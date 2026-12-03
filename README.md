@@ -2,10 +2,7 @@
 
 Service-state awareness for agents. It senses, it never acts.
 
-Sonar is a smoke detector for the systemd user-service layer: a curated
-baseline of the services and timers a machine is expected to run, plus a
-hook that speaks — once — when reality diverges from it. A healthy
-machine produces zero output. Silence is the product.
+Sonar is a smoke detector for the systemd user-service layer: a curated baseline of the services and timers a machine is expected to run, plus a hook that speaks — once — when reality diverges from it. A healthy machine produces zero output. Silence is the product.
 
 ```
 [service-state] backup-agent.service FAILED · weekly-sync.timer missed beat (last 2d04h ago)
@@ -13,48 +10,27 @@ machine produces zero output. Silence is the product.
 
 ## Why
 
-Services fail silently and timers stop firing without telling anyone —
-on workstations, headless boxes, homelabs, and servers alike: units sit
-in `failed` state for weeks, and the weekly sync you rely on simply
-never runs. Monitoring systems exist, but they are built for fleets and
-dashboards. Sonar is built for a different consumer: an agent (or a
-human) that lives on the machine and only needs to know *what changed* —
-once, in plain language, at a cost of nothing when nothing is wrong.
+Services fail silently and timers stop firing without telling anyone — on workstations, headless boxes, homelabs, and servers alike: units sit in `failed` state for weeks, and the weekly sync you rely on simply never runs. Monitoring systems exist, but they are built for fleets and dashboards. Sonar is built for a different consumer: an agent (or a human) that lives on the machine and only needs to know *what changed* — once, in plain language, at a cost of nothing when nothing is wrong.
 
 ## What it detects
 
 - **Failed units** — a baseline service enters `failed` state
 - **Down units** — a baseline service is installed but not running
 - **Missing units** — a baseline service no longer exists at all
-- **Timer starvation** — a baseline timer stopped firing: its last
-  trigger plus its interval (plus grace) is in the past, and the machine
-  was up long enough that it should have fired
+- **Timer starvation** — a baseline timer stopped firing: its last trigger plus its interval (plus grace) is in the past, and the machine was up long enough that it should have fired
 - **Recovery** — a previously announced condition clears
 
-One deliberate asymmetry: bad news waits, good news doesn't. A new
-condition must persist across two cache generations (roughly five
-minutes) before it is announced — crash-loops and boot flicker never
-reach you. Recovery announces immediately.
+One deliberate asymmetry: bad news waits, good news doesn't. A new condition must persist across two cache generations (roughly five minutes) before it is announced — crash-loops and boot flicker never reach you. Recovery announces immediately.
 
-What it does not detect, honestly: a service that is running but deadlocked
-internally is invisible to systemd, and therefore to Sonar. Hung-but-alive
-detection is out of scope.
+What it does not detect, honestly: a service that is running but deadlocked internally is invisible to systemd, and therefore to Sonar. Hung-but-alive detection is out of scope.
 
 ## What it never does
 
 - Notify on a schedule — output is transitions-only
-- Nag — a condition is announced once per session, then re-surfaced at
-  most every 4 hours while it persists (same-day reminders for long-lived
-  sessions whose memory of the first line may have scrolled away);
-  recovery silences it completely
-- Cry wolf at boot — nothing is reportable within the boot grace window,
-  and timer misses are only counted when the machine's uptime covers the
-  whole miss window
-- Run systemctl in the hot path — state is cached (TTL 5 minutes); the
-  hook only ever reads files. Median cost: under a millisecond
-- Leak — everything Sonar writes lives in two XDG directories and either
-  expires or is rewritten whole. The state dir is safe to delete
-  wholesale at any time
+- Nag — a condition is announced once per session, then re-surfaced at most every 4 hours while it persists (same-day reminders for long-lived sessions whose memory of the first line may have scrolled away); recovery silences it completely
+- Cry wolf at boot — nothing is reportable within the boot grace window, and timer misses are only counted when the machine's uptime covers the whole miss window
+- Run systemctl in the hot path — state is cached (TTL 5 minutes); the hook only ever reads files. Median cost: under a millisecond
+- Leak — everything Sonar writes lives in two XDG directories and either expires or is rewritten whole. The state dir is safe to delete wholesale at any time
 
 ## Install
 
@@ -65,9 +41,7 @@ make install
 sonar baseline snapshot --write
 ```
 
-Then curate `~/.config/sonar/baseline.toml`: prune experiment debris,
-trim timers you don't care about, adjust grace periods. The baseline is
-yours — Sonar only knows what you tell it to expect.
+Then curate `~/.config/sonar/baseline.toml`: prune experiment debris, trim timers you don't care about, adjust grace periods. The baseline is yours — Sonar only knows what you tell it to expect.
 
 After any intentional change to the machine's services:
 
@@ -84,12 +58,7 @@ sonar baseline snapshot --write   # write it (refuses overwrite without --force)
 sonar baseline reanchor   # force re-snapshot after intentional changes
 ```
 
-The hook core (`sonar-state.py`) reads a JSON hook payload on stdin and
-writes one plain-text line on stdout — or nothing. That line is the
-entire contract; per-agent adapters translate it into whatever envelope
-the host agent expects. Ships with a Devin CLI adapter
-(`adapters/devin/sonar-state.sh`); adding a new agent means writing one
-thin shell wrapper, nothing more.
+The hook core (`sonar-state.py`) reads a JSON hook payload on stdin and writes one plain-text line on stdout — or nothing. That line is the entire contract; per-agent adapters translate it into whatever envelope the host agent expects. Ships with a Devin CLI adapter (`adapters/devin/sonar-state.sh`); adding a new agent means writing one thin shell wrapper, nothing more.
 
 ### Baseline format
 
@@ -104,13 +73,7 @@ ignore = ["tmp-experiment"]   # substrings; matching units are never reported
 "weekly-sync.timer" = { grace = 7200 }   # seconds of slack beyond interval
 ```
 
-**What belongs where:** `[units]` is for services expected to be *running*
-continuously — daemons, bridges, agents. A baseline unit that is stopped
-(`DOWN`), failed (`FAILED`), or uninstalled (`MISSING`) is reported.
-One-shot services do **not** belong here — they are inactive by nature;
-what matters is whether their timer keeps firing, and that is what
-`[timers]` is for. The bootstrap snapshot gets this right automatically:
-it captures only services that were active at snapshot time.
+**What belongs where:** `[units]` is for services expected to be *running* continuously — daemons, bridges, agents. A baseline unit that is stopped (`DOWN`), failed (`FAILED`), or uninstalled (`MISSING`) is reported. One-shot services do **not** belong here — they are inactive by nature; what matters is whether their timer keeps firing, and that is what `[timers]` is for. The bootstrap snapshot gets this right automatically: it captures only services that were active at snapshot time.
 
 ## Configuration
 
@@ -130,8 +93,7 @@ Environment variables, all optional:
 
 - **Supported (MVP):** Ubuntu, systemd user units
 - **Expected to work:** Debian, Fedora — same mechanism, untested
-- **Never:** macOS, Windows, non-systemd Linux. A sonar for launchd or
-  openrc would be a different product sharing a name.
+- **Never:** macOS, Windows, non-systemd Linux. A sonar for launchd or openrc would be a different product sharing a name.
 
 ## Uninstall
 
@@ -139,12 +101,8 @@ Environment variables, all optional:
 make uninstall
 ```
 
-State and baseline are left in place; delete `~/.local/state/sonar` and
-`~/.config/sonar` for full removal.
+State and baseline are left in place; delete `~/.local/state/sonar` and `~/.config/sonar` for full removal.
 
 ## Design
 
-It senses, it never acts. The sense is deliberately dumb — no escalation
-logic, no history, no dashboards. Judgment about what a failure *means*
-belongs to the consumer of the line, not the emitter. A sense that leaks
-files becomes the kind of problem it exists to detect.
+It senses, it never acts. The sense is deliberately dumb — no escalation logic, no history, no dashboards. Judgment about what a failure *means* belongs to the consumer of the line, not the emitter. A sense that leaks files becomes the kind of problem it exists to detect.
