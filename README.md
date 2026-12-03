@@ -2,7 +2,7 @@
 
 Service-state awareness for agents. It senses, it never acts.
 
-Sonar is a smoke detector for the systemd user-service layer: a curated baseline of the services and timers a machine is expected to run, plus a hook that speaks — once — when reality diverges from it. A healthy machine produces zero output. Silence is the product.
+Sonar is a smoke detector for the systemd user-service layer: a curated baseline of the services and timers a machine is expected to run, plus a hook that speaks when reality diverges from it — and otherwise not at all. A healthy machine produces zero output. Silence is the product.
 
 ```
 [service-state] backup-agent.service FAILED · weekly-sync.timer missed beat (last 2d04h ago)
@@ -10,7 +10,7 @@ Sonar is a smoke detector for the systemd user-service layer: a curated baseline
 
 ## Why
 
-Services fail silently and timers stop firing without telling anyone — on workstations, headless boxes, homelabs, and servers alike: units sit in `failed` state for weeks, and the weekly sync you rely on simply never runs. Monitoring systems exist, but they are built for fleets and dashboards. Sonar is built for a different consumer: an agent (or a human) that lives on the machine and only needs to know *what changed* — once, in plain language, at a cost of nothing when nothing is wrong.
+Services fail silently and timers stop firing without telling anyone — on workstations, headless boxes, homelabs, and servers alike: units sit in `failed` state for weeks, and the weekly sync you rely on simply never runs. Monitoring systems exist, but they are built for fleets and dashboards. Sonar is built for a different consumer: an agent (or a human) that lives on the machine and only needs to know *what changed*, in plain language, at a cost of nothing when nothing is wrong.
 
 ## What it detects
 
