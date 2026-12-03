@@ -8,11 +8,8 @@ install: check
 	mkdir -p $(BINDIR) $(HOOKDIR)
 	cp src/sonar_lib.py src/sonar-state.py $(HOOKDIR)/
 	cp src/sonar $(BINDIR)/sonar
-	sed -i 's|os.path.dirname(os.path.abspath(__file__))|os.path.dirname(os.path.abspath(__file__))|' $(HOOKDIR)/sonar-state.py
 	mkdir -p $(HOOKDIR)/adapters/devin
 	cp adapters/devin/sonar-state.sh $(HOOKDIR)/adapters/devin/
-	# retarget the adapter at the installed location
-	sed -i 's|$$(cd "$$(dirname "$$0")/../../src" && pwd)|$(HOOKDIR)|' $(HOOKDIR)/adapters/devin/sonar-state.sh
 	chmod +x $(BINDIR)/sonar $(HOOKDIR)/sonar-state.py $(HOOKDIR)/adapters/devin/sonar-state.sh
 	@echo "installed: $(BINDIR)/sonar + $(HOOKDIR)/"
 	@echo "next: sonar baseline snapshot --write"

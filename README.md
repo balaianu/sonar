@@ -29,7 +29,7 @@ What it does not detect, honestly: a service that is running but deadlocked inte
 - Notify on a schedule — output is transitions-only
 - Nag — a condition is announced once per session, then re-surfaced at most every 4 hours while it persists (same-day reminders for long-lived sessions whose memory of the first line may have scrolled away); recovery silences it completely
 - Cry wolf at boot — nothing is reportable within the boot grace window, and timer misses are only counted when the machine's uptime covers the whole miss window
-- Run systemctl in the hot path — state is cached (TTL 5 minutes); the hook only ever reads files. Median cost: under a millisecond
+- Block on systemctl — systemd state is cached (TTL 5 minutes). A cache-warm hook run costs under a millisecond of reading; once per TTL the refresh happens inline and costs one batched `systemctl show` (tens of milliseconds). If systemctl itself hangs or fails, the cache serves stale and the watchdog degrades to silence — never to cost, never to false alarms
 - Leak — everything Sonar writes lives in two XDG directories and either expires or is rewritten whole. The state dir is safe to delete wholesale at any time
 
 ## Install
@@ -65,6 +65,8 @@ The hook core (`sonar-state.py`) reads a JSON hook payload on stdin and writes o
 ```toml
 [settings]
 ignore = ["tmp-experiment"]   # substrings; matching units are never reported
+# boot_grace = 600            # overrides SONAR_BOOT_GRACE for this machine
+# timer_grace = 3600          # default slack for timers without explicit grace
 
 [units]
 "backup-agent.service" = {}
@@ -86,6 +88,7 @@ Environment variables, all optional:
 | `SONAR_BOOT_GRACE` | `600` | seconds of uptime before anything is reportable |
 | `SONAR_TIMER_GRACE` | `3600` | default slack for timers without explicit grace |
 | `SONAR_RESEND_INTERVAL` | `14400` | seconds before a persistent condition is re-announced within a session (4h — same-day reminders) |
+| `SONAR_TOLD_TTL_DAYS` | `14` | days before an untouched per-session told-file is reaped |
 | `SONAR_STATE_DIR` | `~/.local/state/sonar` | evidence: cache, confirmations, told-state |
 | `SONAR_CONFIG_DIR` | `~/.config/sonar` | intent: the baseline |
 

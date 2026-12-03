@@ -17,7 +17,7 @@ import sonar_lib
 
 def main() -> None:
     try:
-        raw = sys.stdin.read()
+        raw = sys.stdin.read(65536)
     except Exception:
         raw = ""
     session_id = "unknown"

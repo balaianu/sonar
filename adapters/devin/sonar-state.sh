@@ -14,7 +14,13 @@ if echo "$input" | grep -q "<task-notification>"; then
   exit 0
 fi
 
-SONAR_SRC="$(cd "$(dirname "$0")/../../src" && pwd)"
+# Resolve the core: repo layout when running from a checkout, installed
+# location otherwise. SONAR_HOME overrides both.
+if [ -f "$(dirname "$0")/../../src/sonar-state.py" ]; then
+  SONAR_SRC="$(cd "$(dirname "$0")/../../src" && pwd)"
+else
+  SONAR_SRC="${SONAR_HOME:-$HOME/.local/share/sonar}"
+fi
 
 line=$(printf '%s' "$input" | python3 "$SONAR_SRC/sonar-state.py" 2>/dev/null)
 
@@ -27,5 +33,9 @@ fi
 
 # Debug log (same pattern as the soma wrapper — proved its worth the first time
 # a hook silently didn't fire)
-echo "$(date -Iseconds) Sonar state fired (line=${line:+yes})" >> ~/.config/devin/hooks/hook-debug.log 2>/dev/null || true
+DBG=~/.config/devin/hooks/hook-debug.log
+if [ -f "$DBG" ] && [ "$(stat -c%s "$DBG" 2>/dev/null || echo 0)" -gt 65536 ]; then
+  tail -c 32768 "$DBG" > "$DBG.sonarcap" 2>/dev/null && mv "$DBG.sonarcap" "$DBG" 2>/dev/null
+fi
+echo "$(date -Iseconds) Sonar state fired (line=${line:+yes})" >> "$DBG" 2>/dev/null || true
 exit 0

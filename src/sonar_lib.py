@@ -5,6 +5,7 @@ See spec: ~/Documents/projects/personal/sonar/spec.md
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -17,30 +18,21 @@ CONFIG_DIR = Path(os.environ.get("SONAR_CONFIG_DIR", Path.home() / ".config/sona
 BASELINE_FILE = CONFIG_DIR / "baseline.toml"
 MACHINE_STATE = STATE_DIR / "machine-state.json"
 
-CACHE_TTL = int(os.environ.get("SONAR_CACHE_TTL", "300"))
-BOOT_GRACE = int(os.environ.get("SONAR_BOOT_GRACE", "600"))
-TOLD_TTL_DAYS = int(os.environ.get("SONAR_TOLD_TTL_DAYS", "14"))
-DEFAULT_TIMER_GRACE = int(os.environ.get("SONAR_TIMER_GRACE", "3600"))
-RESEND_INTERVAL = int(os.environ.get("SONAR_RESEND_INTERVAL", str(4 * 3600)))
 
-CFG_DEFAULTS = """# Sonar baseline — curated expectation of this machine's service layer.
-# Reanchor after intentional changes: `sonar baseline snapshot --write`
+def _env_int(name: str, default: int) -> int:
+    # a typo'd env var must degrade to the default, not kill the watchdog at import
+    try:
+        return int(os.environ.get(name, str(default)))
+    except (TypeError, ValueError):
+        return default
 
-[settings]
-# minutes of uptime before anything is reportable (boot noise)
-# boot_grace = 600
-# default seconds of slack beyond a timer's interval before a miss counts
-# timer_grace = 3600
 
-# [units]
-# "backup-agent.service" = {}
-
-# [timers]
-# "weekly-sync.timer" = { grace = 7200 }
-
-# ignore unit names matching any substring in this list
-ignore = []
-"""
+CACHE_TTL = _env_int("SONAR_CACHE_TTL", 300)
+BOOT_GRACE = _env_int("SONAR_BOOT_GRACE", 600)
+TOLD_TTL_DAYS = _env_int("SONAR_TOLD_TTL_DAYS", 14)
+DEFAULT_TIMER_GRACE = _env_int("SONAR_TIMER_GRACE", 3600)
+RESEND_INTERVAL = _env_int("SONAR_RESEND_INTERVAL", 4 * 3600)
+RECOVERY_KEEP = _env_int("SONAR_RECOVERY_KEEP", 24 * 3600)
 
 
 def _read_uptime() -> float:
@@ -50,100 +42,75 @@ def _read_uptime() -> float:
         return 0.0
 
 
-def _run_systemctl(args: list[str]) -> list | str | None:
+def _chmod_private(path: Path, is_dir: bool = False) -> None:
+    try:
+        path.chmod(0o700 if is_dir else 0o600)
+    except Exception:
+        pass
+
+
+def _parse_show_timestamp(value: str) -> float | None:
+    """Parse systemctl show timestamps: 'Mon 2026-12-07 09:30:00 EET' or empty.
+    Format is fixed-structure, not humanized. Naive local time — matches how
+    systemd itself relates these to wall-clock."""
+    if not value:
+        return None
+    parts = value.split()
+    if len(parts) < 3:
+        return None
+    try:
+        import datetime as _dt
+        return _dt.datetime.strptime(f"{parts[1]} {parts[2]}", "%Y-%m-%d %H:%M:%S").timestamp()
+    except Exception:
+        return None
+
+
+def read_systemd_live(baseline: dict) -> dict | None:
+    """Fresh read of exactly the baseline's units and timers, via one batched
+    `systemctl show` (machine-parseable key=value, immune to list-output formats,
+    locale, and garbage-collected inactive units). None on failure — a failed
+    read must never masquerade as an empty system."""
+    units_wanted = sorted(baseline.get("units", {}))
+    timers_wanted = sorted(baseline.get("timers", {}))
+    names = units_wanted + timers_wanted
+    if not names:
+        return {"ts": time.time(), "units": {}, "timers": {}}
     try:
         out = subprocess.run(
-            ["systemctl", "--user", "--no-pager", *args],
+            ["systemctl", "--user", "--no-pager", "show", *names,
+             "-p", "Id,LoadState,ActiveState,SubState,NextElapseUSecRealtime,LastTriggerUSec"],
             capture_output=True, text=True, timeout=15,
         )
-        if args[0] == "list-units":
-            return json.loads(out.stdout) if out.stdout.strip() else []
-        return out.stdout
     except Exception:
         return None
-
-
-def _parse_timers(text: str) -> dict[str, dict]:
-    """Parse list-timers plain output. Lines: NEXT date time  left  LAST date time  passed  UNIT  ACTIVATES"""
-    timers = {}
-    for line in text.splitlines():
-        parts = line.split()
-        # find unit names ending in .timer; the unit column is second-to-last
-        timer_units = [p for p in parts if p.endswith(".timer")]
-        if not timer_units:
-            continue
-        unit = timer_units[0]
-        try:
-            idx = parts.index(unit)
-        except ValueError:
-            continue
-        # columns before idx: NEXT(3 tokens: dow date time) left(2) LAST(3) passed(2) — layout varies;
-        # use dateutil-free approach: reconstruct from both ends
-        try:
-            # LAST timestamp is tokens idx-5, idx-4, idx-3 (e.g. "Thu" "2026-12-03" "04:00:36") — no wait,
-            # actual layout: NEXT dow date time | left | LAST dow date time | passed | unit activates
-            # We parse: first 4 tokens after split are NEXT dow? Actually simpler: regex-like scan
-            pass
-        except Exception:
-            pass
-        timers[unit] = {"raw": line, "parts": parts, "idx": idx}
-    return timers
-
-
-def _parse_timer_line(parts: list[str], idx: int) -> dict | None:
-    """Extract next/last unix timestamps from a list-timers line's tokens.
-
-    Layout (no-legend): NEXT_DOW NEXT_DATE NEXT_TIME LEFT LAST_DOW LAST_DATE LAST_TIME PASSED UNIT ACTIVATES
-    Dates are locale-ish but systemd uses ISO-ish 'YYYY-MM-DD HH:MM:SS' in modern versions."""
-    try:
-        # find tokens matching YYYY-MM-DD
-        date_idx = [i for i, p in enumerate(parts) if len(p) == 10 and p[4] == "-" and p[7] == "-" and p[:4].isdigit()]
-        if len(date_idx) < 1:
-            return None
-        out = {}
-        import datetime as _dt
-        if len(date_idx) >= 1:
-            i = date_idx[0]
-            nxt = _dt.datetime.strptime(f"{parts[i]} {parts[i+1]}", "%Y-%m-%d %H:%M:%S")
-            out["next"] = nxt.timestamp()
-        if len(date_idx) >= 2:
-            j = date_idx[1]
-            last = _dt.datetime.strptime(f"{parts[j]} {parts[j+1]}", "%Y-%m-%d %H:%M:%S")
-            out["last"] = last.timestamp()
-        else:
-            out["last"] = None  # never fired
-        return out
-    except Exception:
+    if out.returncode != 0:
         return None
 
-
-def read_systemd_live() -> dict | None:
-    """Fresh read of the service layer. None on failure."""
-    units = _run_systemctl(["list-units", "--type=service", "--output=json", "--all"])
-    if units is None:
-        return None
-    timers_text = _run_systemctl(["list-timers", "--all", "--no-legend"])
-    timers = {}
-    if isinstance(timers_text, str):
-        for line in timers_text.splitlines():
-            parts = line.split()
-            timer_units = [p for p in parts if p.endswith(".timer")]
-            if not timer_units:
-                continue
-            unit = timer_units[0]
-            try:
-                idx = parts.index(unit)
-            except ValueError:
-                continue
-            parsed = _parse_timer_line(parts, idx)
-            if parsed:
-                timers[unit] = parsed
-    return {
-        "ts": time.time(),
-        "units": {u["unit"]: {"active": u.get("active"), "sub": u.get("sub"), "load": u.get("load")}
-                  for u in units if isinstance(u, dict) and "unit" in u},
-        "timers": timers,
-    }
+    units: dict[str, dict] = {}
+    timers: dict[str, dict] = {}
+    for block in out.stdout.split("\n\n"):
+        props = {}
+        for line in block.strip().splitlines():
+            if "=" in line:
+                k, _, v = line.partition("=")
+                props[k.strip()] = v.strip()
+        uid = props.get("Id")
+        if not uid:
+            continue
+        if uid in units_wanted:
+            units[uid] = {
+                "load": props.get("LoadState", ""),
+                "active": props.get("ActiveState", ""),
+                "sub": props.get("SubState", ""),
+            }
+        elif uid in timers_wanted:
+            timers[uid] = {
+                "load": props.get("LoadState", ""),
+                "active": props.get("ActiveState", ""),
+                "next": _parse_show_timestamp(props.get("NextElapseUSecRealtime", "")),
+                "last": _parse_show_timestamp(props.get("LastTriggerUSec", "")),
+            }
+    return {"ts": time.time(), "units": units, "timers": timers}
 
 
 def load_machine_state() -> dict:
@@ -153,12 +120,26 @@ def load_machine_state() -> dict:
         return {}
 
 
+def _atomic_write(path: Path, content: str) -> None:
+    """tmp+replace with a unique tmp name — a fixed tmp path races when two
+    hooks fire simultaneously."""
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(content)
+        tmp.replace(path)
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
 def save_machine_state(state: dict) -> None:
     try:
         STATE_DIR.mkdir(parents=True, exist_ok=True)
-        tmp = MACHINE_STATE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(state, indent=1))
-        tmp.replace(MACHINE_STATE)
+        _chmod_private(STATE_DIR, is_dir=True)
+        _atomic_write(MACHINE_STATE, json.dumps(state, indent=1))
+        _chmod_private(MACHINE_STATE)
     except Exception:
         pass
 
@@ -180,16 +161,16 @@ def gc_told() -> None:
         pass
 
 
-def current_state() -> dict | None:
+def current_state(baseline: dict) -> dict | None:
     """TTL-cached systemd state. Refreshes cache when stale; runs GC amortized."""
     state = load_machine_state()
     cache = state.get("cache")
     now = time.time()
     if cache and now - cache.get("ts", 0) < CACHE_TTL:
         return cache
-    live = read_systemd_live()
+    live = read_systemd_live(baseline)
     if live is None:
-        return cache  # stale beats nothing
+        return cache  # stale beats nothing — never cache a failure as reality
     state["cache"] = live
     save_machine_state(state)
     gc_told()
@@ -197,25 +178,30 @@ def current_state() -> dict | None:
 
 
 def load_baseline() -> dict:
+    """Missing or unreadable baseline = empty expectation = silence, by design.
+    A corrupt baseline producing blindness is a documented hazard: keep the file valid."""
+    empty = {"units": {}, "timers": {}, "ignore": [], "settings": {}}
     if not BASELINE_FILE.exists():
-        return {"units": {}, "timers": {}, "ignore": []}
+        return empty
     try:
         data = tomllib.loads(BASELINE_FILE.read_text())
+        settings = data.get("settings", {})
         return {
             "units": data.get("units", {}),
             "timers": data.get("timers", {}),
-            "ignore": data.get("settings", {}).get("ignore", []),
+            "ignore": settings.get("ignore", []) if isinstance(settings, dict) else [],
+            "settings": settings if isinstance(settings, dict) else {},
         }
     except Exception:
-        return {"units": {}, "timers": {}, "ignore": []}
+        return empty
 
 
 def compute_events(state: dict, baseline: dict) -> list[dict]:
-    """Diff current cache against baseline. Returns candidate events (pre-hold)."""
+    """Diff current state against baseline. Returns candidate events (pre-hold)."""
     events = []
     now = time.time()
     uptime = _read_uptime()
-    if uptime < BOOT_GRACE:
+    if uptime < baseline.get("settings", {}).get("boot_grace", BOOT_GRACE):
         return []
     units = state.get("units", {})
     timers = state.get("timers", {})
@@ -228,7 +214,9 @@ def compute_events(state: dict, baseline: dict) -> list[dict]:
         if ignored(unit):
             continue
         cur = units.get(unit)
-        if cur is None or cur.get("load") not in ("loaded",):
+        if cur is None or cur.get("load") == "not-found":
+            events.append({"kind": "unit_missing", "unit": unit})
+        elif cur.get("load") not in ("loaded",):
             events.append({"kind": "unit_missing", "unit": unit})
         elif cur.get("active") == "failed" or cur.get("sub") == "failed":
             events.append({"kind": "unit_failed", "unit": unit})
@@ -237,26 +225,29 @@ def compute_events(state: dict, baseline: dict) -> list[dict]:
             # (oneshot services are inactive by nature; they belong in [timers])
             events.append({"kind": "unit_inactive", "unit": unit, "state": cur.get("active")})
 
-    # also surface ANY failed unit in baseline-adjacent reality (failed units not in baseline
-    # are noise — experiments fail; only baseline matters per spec)
+    timer_grace_default = baseline.get("settings", {}).get("timer_grace", DEFAULT_TIMER_GRACE)
     for timer, cfg in baseline.get("timers", {}).items():
         if ignored(timer):
             continue
         t = timers.get(timer)
-        if t is None:
+        if t is None or t.get("load") == "not-found":
             events.append({"kind": "timer_missing", "unit": timer})
             continue
-        last = t.get("last")
-        nxt = t.get("next")
-        if last is None:
-            continue  # never fired — nothing to miss yet
-        interval = (nxt - last) if nxt and nxt > last else None
-        grace = cfg.get("grace", DEFAULT_TIMER_GRACE) if isinstance(cfg, dict) else DEFAULT_TIMER_GRACE
-        if interval:
-            deadline = last + interval + grace
-        else:
-            deadline = last + grace
-        # uptime must cover the whole window (machine was up to fire it)
+        last, nxt = t.get("last"), t.get("next")
+        if last is None or nxt is None:
+            # never fired, or no future elapse — no interval is computable,
+            # so no beat can be defined as missed. dead/expired timers are a
+            # config fact, not a starvation signal.
+            continue
+        interval = nxt - last
+        if interval <= 0:
+            continue
+        grace = cfg.get("grace", timer_grace_default) if isinstance(cfg, dict) else timer_grace_default
+        deadline = last + interval + grace
+        # uptime must cover the whole window (machine was up to fire it).
+        # note: /proc/uptime includes suspend time on modern kernels; realtime
+        # timers catch up on wake and refresh last, so the approximation is
+        # benign in practice.
         if now > deadline and uptime > (now - last):
             events.append({"kind": "timer_missed", "unit": timer, "last": last})
 
@@ -264,8 +255,9 @@ def compute_events(state: dict, baseline: dict) -> list[dict]:
 
 
 def _told_file(session_id: str) -> Path:
-    safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in session_id)[:64] or "unknown"
-    return STATE_DIR / "told" / f"{safe}.json"
+    safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in session_id)[:48] or "unknown"
+    digest = hashlib.sha1(session_id.encode()).hexdigest()[:8]
+    return STATE_DIR / "told" / f"{safe}-{digest}.json"
 
 
 def _load_told(session_id: str) -> dict:
@@ -279,39 +271,53 @@ def _save_told(session_id: str, told: dict) -> None:
     try:
         d = STATE_DIR / "told"
         d.mkdir(parents=True, exist_ok=True)
+        _chmod_private(d, is_dir=True)
         f = _told_file(session_id)
-        tmp = f.with_suffix(".tmp")
-        tmp.write_text(json.dumps(told))
-        tmp.replace(f)
+        _atomic_write(f, json.dumps(told))
+        _chmod_private(f)
     except Exception:
         pass
 
 
 def filter_for_session(events: list[dict], session_id: str) -> list[dict]:
-    """Per-session told-state with hold: a condition is announced once, when confirmed
-    (seen in the persistent machine diff), and recovery is announced when it clears.
+    """Per-session told-state with confirmation hold and per-session recovery.
 
-    Hold model: events must persist across two cache generations before first
-    announcement — tracked in machine-state 'confirmed' map shared across sessions,
-    while told/ tracks what THIS session has heard."""
+    Lifecycle: a condition confirms after persisting min(CACHE_TTL, 300)s, is
+    announced once per session, resends after RESEND_INTERVAL while it persists.
+    When it clears, the confirmed entry is NOT deleted — it is marked cleared
+    and each session consumes its own recovery independently; cleared entries
+    are purged after RECOVERY_KEEP. Wall-clock based: multi-generational
+    persistence is approximated, not counted."""
     state = load_machine_state()
     confirmed = state.get("confirmed", {})
     now = time.time()
     changed = False
 
-    # update confirmations: event kinds+units currently observed
     current_keys = {f"{e['kind']}:{e['unit']}" for e in events}
+
+    # newly observed conditions start their confirmation clock;
+    # a condition returning after clearing re-arms from scratch
     for key in sorted(current_keys):
-        if key not in confirmed:
+        entry = confirmed.get(key)
+        if entry is None:
             confirmed[key] = {"first": now}
             changed = True
-    # drop confirmations that cleared → these are recovery events
-    recoveries = []
+        elif "cleared" in entry:
+            del entry["cleared"]
+            entry["first"] = now
+            changed = True
+
+    # cleared conditions: mark (do NOT delete — every session deserves its all-clear)
     for key in list(confirmed):
-        if key not in current_keys:
-            kind, unit = key.split(":", 1)
-            # only announce recovery if it was ever announced (confirm-age passed)
-            recoveries.append({"kind": "recovered", "unit": unit, "was": kind})
+        entry = confirmed[key]
+        if key not in current_keys and "cleared" not in entry:
+            entry["cleared"] = now
+            changed = True
+
+    # purge cleared entries past the keep window
+    for key in list(confirmed):
+        entry = confirmed[key]
+        if "cleared" in entry and now - entry["cleared"] > RECOVERY_KEEP:
             del confirmed[key]
             changed = True
 
@@ -319,12 +325,15 @@ def filter_for_session(events: list[dict], session_id: str) -> list[dict]:
         state["confirmed"] = confirmed
         save_machine_state(state)
 
-    # events eligible for telling: confirmed older than one cache TTL (persisted)
+    # units with an active condition — used to suppress misleading recoveries
+    # when the unit merely changed failure kind (failed -> inactive is not recovery)
+    units_with_active = {key.split(":", 1)[1] for key in current_keys}
+
     eligible = []
     for e in events:
         key = f"{e['kind']}:{e['unit']}"
         c = confirmed.get(key)
-        if c and now - c["first"] >= min(CACHE_TTL, 300):
+        if c and "cleared" not in c and now - c["first"] >= min(CACHE_TTL, 300):
             eligible.append(e)
 
     told = _load_told(session_id)
@@ -337,19 +346,25 @@ def filter_for_session(events: list[dict], session_id: str) -> list[dict]:
             out.append(e)
             told.setdefault("announced", {})[key] = now
             told_changed = True
-    for r in recoveries:
-        key = f"{r['was']}:{r['unit']}"
+
+    # recoveries: cleared entries this session was told about
+    for key, entry in confirmed.items():
+        if "cleared" not in entry:
+            continue
+        kind, unit = key.split(":", 1)
         if key in told.get("announced", {}):
-            out.append(r)
+            if unit not in units_with_active:
+                out.append({"kind": "recovered", "unit": unit, "was": kind})
             del told["announced"][key]
             told_changed = True
+
     if told_changed:
         _save_told(session_id, told)
     return out
 
 
 def _fmt_age(ts: float) -> str:
-    mins = int((time.time() - ts) / 60)
+    mins = max(0, int((time.time() - ts) / 60))
     if mins < 60:
         return f"{mins}m"
     if mins < 1440:
@@ -380,14 +395,18 @@ def render_line(events: list[dict]) -> str:
 
 def sense(session_id: str, mode: str = "transitions") -> str:
     """The whole sense: cache-aware read, diff, session filtering, render.
-    Never raises."""
+    Never raises. Boot grace short-circuits before ANY state mutation —
+    an empty event list during grace must never read as 'everything cleared'."""
     try:
         if mode == "off":
             return ""
-        state = current_state()
+        baseline = load_baseline()
+        grace = baseline.get("settings", {}).get("boot_grace", BOOT_GRACE)
+        if _read_uptime() < grace:
+            return ""
+        state = current_state(baseline)
         if state is None:
             return ""
-        baseline = load_baseline()
         events = compute_events(state, baseline)
         filtered = filter_for_session(events, session_id)
         return render_line(filtered)
@@ -396,37 +415,56 @@ def sense(session_id: str, mode: str = "transitions") -> str:
 
 
 def snapshot_baseline() -> dict:
-    """Capture current healthy state as a baseline candidate."""
-    live = read_systemd_live() or {"units": {}, "timers": {}}
-    units = {name: {} for name, u in live["units"].items()
-             if u.get("active") == "active"}
+    """Capture current healthy state as a baseline candidate. Uses list-units
+    here (not show) because discovery is the point — only active services and
+    all timers are candidates."""
+    try:
+        out = subprocess.run(
+            ["systemctl", "--user", "--no-pager", "list-units", "--type=service", "--output=json"],
+            capture_output=True, text=True, timeout=15,
+        )
+        units_raw = json.loads(out.stdout) if out.returncode == 0 and out.stdout.strip() else []
+    except Exception:
+        units_raw = []
+    try:
+        tout = subprocess.run(
+            ["systemctl", "--user", "--no-pager", "list-timers", "--all", "--no-legend"],
+            capture_output=True, text=True, timeout=15,
+        )
+        lines = tout.stdout.splitlines() if tout.returncode == 0 else []
+    except Exception:
+        lines = []
+    units = {u["unit"]: {} for u in units_raw
+             if isinstance(u, dict) and u.get("active") == "active"}
     timers = {}
-    for name, t in live["timers"].items():
-        last, nxt = t.get("last"), t.get("next")
-        if last and nxt and nxt > last:
-            interval = nxt - last
-            timers[name] = {"grace": int(max(interval * 0.25, 1800))}
-        else:
-            timers[name] = {}
+    for line in lines:
+        for tok in line.split():
+            if tok.endswith(".timer"):
+                timers[tok] = {}
+                break
     return {"units": units, "timers": timers, "ignore": []}
+
+
+def _toml_str(s: str) -> str:
+    return json.dumps(s)
 
 
 def baseline_to_toml(base: dict) -> str:
     lines = ["# Sonar baseline — curated expectation of this machine's service layer.",
-             "# Reanchor after intentional changes: `sonar baseline snapshot --write`",
+             "# Reanchor after intentional changes: `sonar baseline reanchor`",
              "", "[settings]", "# boot_grace = 600", "# timer_grace = 3600"]
     ignore = base.get("ignore", [])
-    lines.append("ignore = [" + ", ".join(f'"{p}"' for p in ignore) + "]")
+    lines.append("ignore = [" + ", ".join(_toml_str(p) for p in ignore) + "]")
     lines.append("")
     lines.append("[units]")
     for u in sorted(base.get("units", {})):
-        lines.append(f'"{u}" = {{}}')
+        lines.append(f'{_toml_str(u)} = {{}}')
     lines.append("")
     lines.append("[timers]")
     for t in sorted(base.get("timers", {})):
         grace = base["timers"][t].get("grace")
-        if grace:
-            lines.append(f'"{t}" = {{ grace = {grace} }}')
+        if grace is not None:
+            lines.append(f'{_toml_str(t)} = {{ grace = {int(grace)} }}')
         else:
-            lines.append(f'"{t}" = {{}}')
+            lines.append(f'{_toml_str(t)} = {{}}')
     return "\n".join(lines) + "\n"
