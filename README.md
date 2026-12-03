@@ -106,3 +106,11 @@ State and baseline are left in place; delete `~/.local/state/sonar` and `~/.conf
 ## Design
 
 It senses, it never acts. The sense is deliberately dumb — no escalation logic, no history, no dashboards. Judgment about what a failure *means* belongs to the consumer of the line, not the emitter. A sense that leaks files becomes the kind of problem it exists to detect.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) — the short version: stdlib only, the hook never raises, and silence is the feature.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
