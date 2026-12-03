@@ -31,9 +31,10 @@ else
   echo '{}'
 fi
 
-# Debug log (same pattern as the soma wrapper — proved its worth the first time
-# a hook silently didn't fire)
-DBG=~/.config/devin/hooks/hook-debug.log
+# Debug log inside sonar's own state dir — the XDG invariant covers adapters
+# too. Proved its worth the first time a hook silently didn't fire.
+DBG="${SONAR_STATE_DIR:-$HOME/.local/state/sonar}/hook-debug.log"
+mkdir -p "$(dirname "$DBG")" 2>/dev/null
 if [ -f "$DBG" ] && [ "$(stat -c%s "$DBG" 2>/dev/null || echo 0)" -gt 65536 ]; then
   tail -c 32768 "$DBG" > "$DBG.sonarcap" 2>/dev/null && mv "$DBG.sonarcap" "$DBG" 2>/dev/null
 fi

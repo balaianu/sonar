@@ -1,7 +1,6 @@
 """Sonar core logic — service-state awareness for agents.
 
 It senses, it never acts. Never raises: worst case is silence.
-See spec: ~/Documents/projects/personal/sonar/spec.md
 """
 from __future__ import annotations
 
