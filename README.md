@@ -1,5 +1,11 @@
 # Sonar
 
+[![CI](https://github.com/balaianu/sonar/actions/workflows/ci.yml/badge.svg)](https://github.com/balaianu/sonar/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
+[![Version](https://img.shields.io/github/v/release/balaianu/sonar?color=green)](https://github.com/balaianu/sonar/releases)
+[![Python](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/)
+[![Buy Me A Coffee](https://img.shields.io/badge/☕-Buy%20Me%20A%20Coffee-yellow)](https://buymeacoffee.com/balaianu)
+
 Service-state awareness for agents. It senses, it never acts.
 
 Sonar is a smoke detector for the systemd user-service layer: a curated baseline of the services and timers a machine is expected to run, plus a hook that speaks when reality diverges from it — and otherwise not at all. A healthy machine produces zero output. Silence is the product.
@@ -170,6 +176,12 @@ It senses, it never acts. The sense is deliberately dumb — no escalation logic
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) — the short version: stdlib only, the hook never raises, and silence is the feature.
+
+## Support
+
+If you find this tool useful, consider buying me a coffee:
+
+[![Buy Me A Coffee](https://img.shields.io/badge/☕-Buy%20Me%20A%20Coffee-yellow)](https://buymeacoffee.com/balaianu)
 
 ## License
 
