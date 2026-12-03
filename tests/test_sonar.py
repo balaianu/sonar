@@ -19,6 +19,10 @@ os.environ.setdefault("SONAR_CONFIG_DIR", tempfile.mkdtemp(prefix="sonar-test-co
 
 import sonar_lib as s  # noqa: E402
 
+# CI runners boot fresh; uptime-dependent behavior must not depend on the
+# host. Tests exercising boot grace override this themselves.
+s._read_uptime = lambda: 999999.0
+
 NOW = time.time()
 
 
