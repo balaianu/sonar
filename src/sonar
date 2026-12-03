@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+"""sonar — CLI for baseline management and state inspection."""
+import argparse
+import os
+import sys
+import time
+
+for _p in (os.path.dirname(os.path.abspath(__file__)),
+           os.path.expanduser("~/.local/share/sonar")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+import sonar_lib
+
+
+def cmd_status(_args) -> int:
+    state = sonar_lib.current_state()
+    if state is None:
+        print("sonar: no state readable (systemctl unreachable and no cache)")
+        return 1
+    baseline = sonar_lib.load_baseline()
+    events = sonar_lib.compute_events(state, baseline)
+    age = int(time.time() - state.get("ts", 0))
+    print(f"cache age: {age}s (ttl {sonar_lib.CACHE_TTL}s) · units {len(state.get('units', {}))} · timers {len(state.get('timers', {}))}")
+    print(f"baseline: {len(baseline['units'])} units, {len(baseline['timers'])} timers expected")
+    if not baseline["units"] and not baseline["timers"]:
+        print("baseline is EMPTY — run: sonar baseline snapshot --write")
+    line = sonar_lib.render_line(events)
+    print(line if line else "service layer matches baseline — quiet")
+    machine = sonar_lib.load_machine_state()
+    confirmed = machine.get("confirmed", {})
+    if confirmed:
+        print(f"confirmed conditions: {len(confirmed)}")
+        for k, v in confirmed.items():
+            print(f"  {k} (first seen {sonar_lib._fmt_age(v['first'])} ago)")
+    return 0
+
+
+def cmd_snapshot(args) -> int:
+    base = sonar_lib.snapshot_baseline()
+    toml_text = sonar_lib.baseline_to_toml(base)
+    if args.write:
+        sonar_lib.CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        if sonar_lib.BASELINE_FILE.exists() and not args.force:
+            print(f"baseline exists at {sonar_lib.BASELINE_FILE} — use --force to overwrite")
+            return 1
+        sonar_lib.BASELINE_FILE.write_text(toml_text)
+        print(f"baseline written: {len(base['units'])} units, {len(base['timers'])} timers → {sonar_lib.BASELINE_FILE}")
+        print("curate it: prune experiment debris, trim timers you don't care about")
+    else:
+        sys.stdout.write(toml_text)
+    return 0
+
+
+def cmd_reanchor(args) -> int:
+    args.write = True
+    args.force = True
+    return cmd_snapshot(args)
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(prog="sonar", description="service-state awareness for agents")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("status", help="show current service-layer diff state")
+    bp = sub.add_parser("baseline", help="baseline management")
+    bsub = bp.add_subparsers(dest="bcmd", required=True)
+    snap = bsub.add_parser("snapshot", help="capture current healthy state as baseline")
+    snap.add_argument("--write", action="store_true", help="write to baseline file (refuses overwrite without --force)")
+    snap.add_argument("--force", action="store_true")
+    reanchor = bsub.add_parser("reanchor", help="fresh re-snapshot after intentional service changes")
+    args = p.parse_args()
+    if args.cmd == "status":
+        return cmd_status(args)
+    if args.bcmd == "snapshot":
+        return cmd_snapshot(args)
+    if args.bcmd == "reanchor":
+        return cmd_reanchor(args)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
