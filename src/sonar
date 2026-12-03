@@ -59,8 +59,12 @@ def cmd_reanchor(args) -> int:
     return cmd_snapshot(args)
 
 
+VERSION = "0.1.0"
+
+
 def main() -> int:
     p = argparse.ArgumentParser(prog="sonar", description="service-state awareness for agents")
+    p.add_argument("--version", action="version", version=f"sonar {VERSION}")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("status", help="show current service-layer diff state")
     bp = sub.add_parser("baseline", help="baseline management")
