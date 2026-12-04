@@ -59,7 +59,7 @@ def cmd_reanchor(args) -> int:
     return cmd_snapshot(args)
 
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 
 
 def main() -> int:
