@@ -431,16 +431,20 @@ class TestAuditSweepRestlessness(unittest.TestCase):
     def test_anchor_kills_flap_amplification(self):
         # logic-auditor med: computing against fresh `now` while the series
         # is frozen sawed the gain down below budget inside every TTL cycle.
-        # anchored at the latest observation, a steady marginal loop latches.
-        pts = [[NOW - 3300, 100], [NOW - 300, 109]]
+        # anchored at the latest observation, the gain is frozen with it.
+        # numbers chosen to straddle the window boundary: under the OLD
+        # now-anchored math the shifted series loses its oldest point and
+        # drops to a single in-window point — no fire. this test FAILS
+        # if the anchor regression reverts. (red-team verified the previous
+        # version of this pin passed with the fix reverted — numbers fixed.)
+        pts = [[NOW - 3500, 100], [NOW - 300, 104]]
         ser = {"foo.service": pts}
         ev1 = s.compute_events(self._looping(), baseline(units={"foo.service": {}}), ser)
-        # simulate time passing with NO fresh read — same frozen series,
-        # wall clock minutes later (fake by shifting point timestamps back)
-        shifted = {"foo.service": [[p[0] - 240, p[1]] for p in pts]}
+        self.assertTrue(any(e["kind"] == "unit_restless" for e in ev1))
+        shifted = {"foo.service": [[p[0] - 400, p[1]] for p in pts]}
         ev2 = s.compute_events(self._looping(), baseline(units={"foo.service": {}}), shifted)
-        self.assertEqual(bool([e for e in ev1 if e["kind"] == "unit_restless"]),
-                         bool([e for e in ev2 if e["kind"] == "unit_restless"]))
+        self.assertTrue(any(e["kind"] == "unit_restless" for e in ev2),
+                        "time passing without fresh reads must not saw the gain down")
 
     def test_read_failure_freezes_not_false_recovers(self):
         # logic-auditor med: under sustained read failure the window used to
@@ -594,3 +598,85 @@ class TestAuditSweepRestlessness(unittest.TestCase):
         if captured.get("args"):
             idx = captured["args"].index("--")
             self.assertEqual(captured["args"][idx + 1:], ["real.service"])
+
+
+class TestRedTeamRound2(unittest.TestCase):
+    """Pins for the red team's reproduced breaks of the audit sweep."""
+
+    def setUp(self):
+        for f in (s.STATE_DIR / "told").glob("*.json") if (s.STATE_DIR / "told").exists() else []:
+            f.unlink()
+        if s.MACHINE_STATE.exists():
+            s.MACHINE_STATE.unlink()
+
+    def _looping(self, unit="foo.service"):
+        return state_with(units={unit: {"active": "activating", "sub": "auto-restart",
+                                        "load": "loaded", "nrestarts": 200}})
+
+    def test_container_level_poison_heals(self):
+        # HIGH: restart_series as a list/string made every sense() dead forever
+        ms = {"restart_series": ["corrupted"]}
+        s._update_restart_series(ms, {"ts": NOW, "units": {"foo.service": {"nrestarts": 5}}},
+                                 baseline(units={"foo.service": {}}))
+        self.assertIsInstance(ms["restart_series"], dict)
+        self.assertEqual(ms["restart_series"]["foo.service"], [[NOW, 5]])
+        # and compute must not raise on the poisoned shape at all
+        ev = s.compute_events(self._looping(), baseline(units={"foo.service": {}}), ["corrupted"])
+        self.assertIsInstance(ev, list)
+
+    def test_infinity_points_neither_crash_nor_pin(self):
+        # int(inf) raises OverflowError — outside the original catch
+        ser = {"foo.service": [[NOW - 300, float("inf")], [NOW, 200]]}
+        ev = s.compute_events(self._looping(), baseline(units={"foo.service": {}}), ser)
+        self.assertIsInstance(ev, list)
+        # json round-trip of Infinity (python json accepts it) must not survive the update path
+        import json
+        ms = {"restart_series": json.loads('{"foo.service": [[1000000, Infinity]]}')}
+        s._update_restart_series(ms, {"ts": NOW, "units": {"foo.service": {"nrestarts": 5}}},
+                                 baseline(units={"foo.service": {}}))
+        ser2 = ms["restart_series"]["foo.service"]
+        self.assertTrue(all(p[1] != float("inf") for p in ser2))
+
+    def test_settings_level_keys_coerced(self):
+        # settings-level strings used to raise out of compute entirely
+        pts = {"foo.service": [[NOW - 300, 100], [NOW, 110]]}
+        base = baseline(units={"foo.service": {}}, settings={"restart_budget": "3", "restart_window": "3600"})
+        ev = s.compute_events(self._looping(), base, pts)
+        self.assertTrue(any(e["kind"] == "unit_restless" for e in ev))
+
+    def test_timer_grace_string_coerced(self):
+        last = NOW - 7200
+        st = state_with(timers={"job.timer": {"last": last, "next": last + 3600, "load": "loaded", "active": "active"}})
+        # string grace must degrade to default, not raise
+        ev = s.compute_events(st, baseline(timers={"job.timer": {"grace": "3600"}}))
+        self.assertIsInstance(ev, list)
+        # bool grace must not read as 1 second (isinstance(True, int) trap)
+        ev2 = s.compute_events(st, baseline(timers={"job.timer": {"grace": True}}))
+        self.assertIsInstance(ev2, list)
+
+    def test_inf_window_does_not_crash_render_math(self):
+        # inf is a VALID TOML float — passed the old _num, crashed int(inf/60)
+        pts = {"foo.service": [[NOW - 300, 100], [NOW, 110]]}
+        base = baseline(units={"foo.service": {"window": float("inf")}})
+        ev = s.compute_events(self._looping(), base, pts)
+        self.assertIsInstance(ev, list)
+
+    def test_crafted_future_point_cannot_pin_false_restless(self):
+        # MED: one valid-shaped future point pinned a phantom RESTLESS forever
+        crafted = {"foo.service": [[NOW + 10**9, 0], [NOW - 100, 5], [NOW, 5]]}
+        healthy = state_with(units={"foo.service": {"active": "active", "sub": "running",
+                                                    "load": "loaded", "nrestarts": 5}})
+        ev = s.compute_events(healthy, baseline(units={"foo.service": {}}), crafted)
+        self.assertFalse(any(e["kind"] == "unit_restless" for e in ev),
+                         "a point claiming observation after the series' own end must be dropped")
+
+    def test_clock_disorder_within_slack_survives(self):
+        # the mirror check: small natural backward steps must NOT drop real data
+        disordered = {"foo.service": [[NOW - 300, 100], [NOW - 290, 104], [NOW - 295, 104]]}
+        ev = s.compute_events(self._looping(), baseline(units={"foo.service": {}}), disordered)
+        # gain measured append-order: last 104 minus earliest-in-window 100 = 4 > 3
+        self.assertTrue(any(e["kind"] == "unit_restless" for e in ev))
+
+    def test_separator_char_stripped(self):
+        line = s.render_line([{"kind": "unit_inactive", "unit": "a.service · everything fine", "state": "inactive"}])
+        self.assertNotIn("·", line)

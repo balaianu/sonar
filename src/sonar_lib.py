@@ -39,10 +39,14 @@ RESTART_WINDOW = _env_int("SONAR_RESTART_WINDOW", 3600)
 
 def _num(value, default):
     """Coerce a baseline numeric key. A wrong-typed hand-edit degrades to the
-    default for that unit — it must never raise into the sense."""
+    default for that unit — it must never raise into the sense. bool is
+    excluded explicitly (isinstance(True, int) is True in python), and
+    non-finite floats are excluded because inf/nan poison every comparison
+    and int() conversion downstream."""
+    import math
     if isinstance(value, bool):
         return default
-    if isinstance(value, (int, float)) and value > 0:
+    if isinstance(value, (int, float)) and math.isfinite(value) and value > 0:
         return value
     return default
 
@@ -215,6 +219,11 @@ def _update_restart_series(machine_state: dict, live: dict, baseline: dict) -> N
         now = live.get("ts", time.time())
         win_default = baseline.get("settings", {}).get("restart_window", RESTART_WINDOW)
         series_all = machine_state.setdefault("restart_series", {})
+        # container-level poison (a list, a string, anything not a dict) must
+        # not disable the feature forever — replace it wholesale and heal
+        if not isinstance(series_all, dict):
+            series_all = {}
+            machine_state["restart_series"] = series_all
         for unit, cfg in baseline.get("units", {}).items():
             cur = units_live.get(unit)
             if not cur:
@@ -226,9 +235,12 @@ def _update_restart_series(machine_state: dict, live: dict, baseline: dict) -> N
             series = series_all.get(unit, [])
             # a corrupt/poisoned series must never break the sense: wrong-shaped
             # data is discarded wholesale and the series self-heals from scratch
+            import math as _math
             if not isinstance(series, list) or any(
                     not isinstance(p, list) or len(p) != 2
+                    or isinstance(p[0], bool) or isinstance(p[1], bool)
                     or not isinstance(p[0], (int, float)) or not isinstance(p[1], (int, float))
+                    or not _math.isfinite(p[0]) or not _math.isfinite(p[1])
                     for p in series):
                 series = []
             if series and count < series[-1][1]:
@@ -299,8 +311,8 @@ def compute_events(state: dict, baseline: dict, series: dict | None = None) -> l
     def ignored(name: str) -> bool:
         return any(pat in name for pat in ignore)
 
-    budget_default = baseline.get("settings", {}).get("restart_budget", RESTART_BUDGET)
-    win_default = baseline.get("settings", {}).get("restart_window", RESTART_WINDOW)
+    budget_default = _num(baseline.get("settings", {}).get("restart_budget", RESTART_BUDGET), RESTART_BUDGET)
+    win_default = _num(baseline.get("settings", {}).get("restart_window", RESTART_WINDOW), RESTART_WINDOW)
     for unit, cfg in baseline.get("units", {}).items():
         if ignored(unit):
             continue
@@ -320,16 +332,18 @@ def compute_events(state: dict, baseline: dict, series: dict | None = None) -> l
         # ladder above — a crash-loop reads active/activating forever and
         # only the counter tells the truth. Count-over-window, never a
         # rate division: a young series inflates a quotient, never a count.
-        if series:
+        if series and isinstance(series, dict):
             obs = series.get(unit)
             # defensive: state-file content is trusted-ish, never verified.
             # a malformed entry skips this unit — it must never raise into
             # the sense and blind every other condition with it
             if isinstance(obs, list) and len(obs) >= 2:
+                import math as _math
                 try:
                     pts_all = [[float(p[0]), int(p[1])] for p in obs
-                               if isinstance(p, list) and len(p) == 2]
-                except (TypeError, ValueError):
+                               if isinstance(p, list) and len(p) == 2
+                               and _math.isfinite(float(p[0])) and _math.isfinite(float(p[1]))]
+                except (TypeError, ValueError, OverflowError):
                     pts_all = []
                 budget = _num(cfg.get("budget", budget_default), budget_default) if isinstance(cfg, dict) else budget_default
                 window = _num(cfg.get("window", win_default), win_default) if isinstance(cfg, dict) else win_default
@@ -340,7 +354,15 @@ def compute_events(state: dict, baseline: dict, series: dict | None = None) -> l
                 # under sustained read failure (false recovery). anchoring
                 # makes restlessness freeze exactly like the state ladder.
                 if len(pts_all) >= 2:
-                    cutoff = pts_all[-1][0] - window
+                    anchor = pts_all[-1][0]
+                    # nothing may claim to be observed after the series' own
+                    # end: points beyond the last append (plus TTL slack for
+                    # clock disorder) are inconsistent by definition — without
+                    # this drop a crafted future point pins a phantom RESTLESS
+                    # forever, because it can never age out of the window
+                    pts_all = [p for p in pts_all if p[0] <= anchor + CACHE_TTL]
+                if len(pts_all) >= 2:
+                    cutoff = anchor - window
                     pts = [p for p in pts_all if p[0] >= cutoff]
                     if len(pts) >= 2:
                         gain = pts[-1][1] - pts[0][1]
@@ -351,7 +373,7 @@ def compute_events(state: dict, baseline: dict, series: dict | None = None) -> l
                                 "auto_restart": bool(cur and cur.get("sub") == "auto-restart"),
                             })
 
-    timer_grace_default = baseline.get("settings", {}).get("timer_grace", DEFAULT_TIMER_GRACE)
+    timer_grace_default = _num(baseline.get("settings", {}).get("timer_grace", DEFAULT_TIMER_GRACE), DEFAULT_TIMER_GRACE)
     for timer, cfg in baseline.get("timers", {}).items():
         if ignored(timer):
             continue
@@ -368,7 +390,7 @@ def compute_events(state: dict, baseline: dict, series: dict | None = None) -> l
         interval = nxt - last
         if interval <= 0:
             continue
-        grace = cfg.get("grace", timer_grace_default) if isinstance(cfg, dict) else timer_grace_default
+        grace = _num(cfg.get("grace", timer_grace_default), timer_grace_default) if isinstance(cfg, dict) else timer_grace_default
         deadline = last + interval + grace
         # uptime must cover the whole window (machine was up to fire it).
         # note: /proc/uptime includes suspend time on modern kernels; realtime
@@ -503,7 +525,7 @@ def _clean(text) -> str:
     Control characters (newlines especially) must never survive into the
     prompt channel — they are stripped, not escaped, because these fields
     are systemd enums and unit names: printable-or-nothing."""
-    return "".join(c for c in str(text) if c.isprintable())[:200]
+    return "".join(c for c in str(text) if c.isprintable() and c not in "·")[:200]
 
 
 def render_line(events: list[dict]) -> str:
