@@ -25,12 +25,13 @@ Why the agent as consumer at all, when a five-line cron job with `notify-send` e
 - **Failed units** — a baseline service enters `failed` state
 - **Down units** — a baseline service is installed but not running
 - **Missing units** — a baseline service no longer exists at all
+- **Crash-loops** — a baseline service that systemd keeps restarting: `NRestarts` gains more than the budget (default 3) inside the window (default 1h). Reported as `RESTLESS` — the unit reads active/activating the whole time, so no state diff can see it; only the counter tells the truth
 - **Timer starvation** — a baseline timer stopped firing: its last trigger plus its interval (plus grace) is in the past, and the machine was up long enough that it should have fired
 - **Recovery** — a previously announced condition clears
 
-One deliberate asymmetry: bad news waits, good news doesn't. A new condition must persist for at least five minutes before it is announced — crash-loops and boot flicker never reach you. Because detection rides a five-minute cache cycle, a failure can take up to ten minutes to surface. Recovery announces immediately.
+One deliberate asymmetry: bad news waits, good news doesn't. A new condition must persist for at least five minutes before it is announced — boot flicker and one-shot restarts never reach you. A *sustained* crash-loop is not noise, though: it is exactly what the restlessness detector reports. Because detection rides a five-minute cache cycle, a failure can take up to ten minutes to surface. Recovery announces immediately.
 
-What it does not detect, honestly: a service that is running but deadlocked internally is invisible to systemd, and therefore to Sonar. Hung-but-alive detection is out of scope.
+What it does not detect, honestly: a service that is running but deadlocked internally is invisible to systemd, and therefore to Sonar — hung-but-alive detection is out of scope. A slow crash-loop below the budget rate (one crash an hour, say) stays under the restlessness threshold by design: a service up 59 minutes in 60 is degraded, not deaf, and per-unit `budget`/`window` keys exist for services where the slow shape matters. Operator intervention never accumulates — a manual restart resets the counter, so hands-on debugging cannot false-fire.
 
 ## What it never does
 
@@ -133,6 +134,7 @@ ignore = ["tmp-experiment"]   # substrings; matching units are never reported
 
 [units]
 "backup-agent.service" = {}
+# "flaky-but-fine.service" = { budget = 10, window = 1800 }   # tolerate churn, or tighten for critical units
 
 [timers]
 "weekly-sync.timer" = { grace = 7200 }   # seconds of slack beyond interval
@@ -150,6 +152,8 @@ Environment variables, all optional:
 | `SONAR_CACHE_TTL` | `300` | seconds before systemd state is re-read |
 | `SONAR_BOOT_GRACE` | `600` | seconds of uptime before anything is reportable |
 | `SONAR_TIMER_GRACE` | `3600` | default slack for timers without explicit grace |
+| `SONAR_RESTART_BUDGET` | `3` | automatic restarts inside the window before a unit reads RESTLESS |
+| `SONAR_RESTART_WINDOW` | `3600` | seconds over which restarts are counted |
 | `SONAR_RESEND_INTERVAL` | `14400` | seconds before a persistent condition is re-announced within a session (4h — same-day reminders) |
 | `SONAR_TOLD_TTL_DAYS` | `14` | days before an untouched per-session told-file is reaped |
 | `SONAR_STATE_DIR` | `~/.local/state/sonar` | evidence: cache, confirmations, told-state |

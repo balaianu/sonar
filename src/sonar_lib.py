@@ -32,6 +32,8 @@ TOLD_TTL_DAYS = _env_int("SONAR_TOLD_TTL_DAYS", 14)
 DEFAULT_TIMER_GRACE = _env_int("SONAR_TIMER_GRACE", 3600)
 RESEND_INTERVAL = _env_int("SONAR_RESEND_INTERVAL", 4 * 3600)
 RECOVERY_KEEP = _env_int("SONAR_RECOVERY_KEEP", 24 * 3600)
+RESTART_BUDGET = _env_int("SONAR_RESTART_BUDGET", 3)
+RESTART_WINDOW = _env_int("SONAR_RESTART_WINDOW", 3600)
 
 
 def _read_uptime() -> float:
@@ -77,7 +79,7 @@ def read_systemd_live(baseline: dict) -> dict | None:
     try:
         out = subprocess.run(
             ["systemctl", "--user", "--no-pager", "show", *names,
-             "-p", "Id,LoadState,ActiveState,SubState,NextElapseUSecRealtime,LastTriggerUSec"],
+             "-p", "Id,LoadState,ActiveState,SubState,NextElapseUSecRealtime,LastTriggerUSec,NRestarts"],
             capture_output=True, text=True, timeout=15,
         )
     except Exception:
@@ -97,10 +99,15 @@ def read_systemd_live(baseline: dict) -> dict | None:
         if not uid:
             continue
         if uid in units_wanted:
+            try:
+                nrestarts = int(props.get("NRestarts") or 0)
+            except (TypeError, ValueError):
+                nrestarts = None
             units[uid] = {
                 "load": props.get("LoadState", ""),
                 "active": props.get("ActiveState", ""),
                 "sub": props.get("SubState", ""),
+                "nrestarts": nrestarts,
             }
         elif uid in timers_wanted:
             timers[uid] = {
@@ -160,6 +167,44 @@ def gc_told() -> None:
         pass
 
 
+def _update_restart_series(machine_state: dict, live: dict, baseline: dict) -> None:
+    """One observation per fresh read per baseline unit. Fail-soft throughout:
+    a corrupt series must never break the sense that carries it.
+
+    Counter semantics verified live (2026-12-13): NRestarts counts automatic
+    restarts only, reads 0 in every unit state, and RESETS to zero on manual
+    restart, clean stop, and reboot. A decrease therefore means operator
+    intervention or reboot — the series is discarded and restarted, never
+    reported. Pruning to the window slightly undercounts gain at the boundary
+    (oldest kept point sits inside the window); the direction is conservative,
+    which is the fail-soft side for an alarm."""
+    try:
+        units_live = live.get("units", {})
+        now = live.get("ts", time.time())
+        win_default = baseline.get("settings", {}).get("restart_window", RESTART_WINDOW)
+        series_all = machine_state.setdefault("restart_series", {})
+        for unit, cfg in baseline.get("units", {}).items():
+            cur = units_live.get(unit)
+            if not cur:
+                continue
+            count = cur.get("nrestarts")
+            if count is None:
+                continue
+            window = cfg.get("window", win_default) if isinstance(cfg, dict) else win_default
+            series = series_all.get(unit, [])
+            if series and count < series[-1][1]:
+                series = []
+            series.append([now, count])
+            cutoff = now - window
+            series = [p for p in series if p[0] >= cutoff]
+            series_all[unit] = series
+        for unit in list(series_all):
+            if unit not in baseline.get("units", {}):
+                del series_all[unit]
+    except Exception:
+        pass
+
+
 def current_state(baseline: dict) -> dict | None:
     """TTL-cached systemd state. Refreshes cache when stale; runs GC amortized."""
     state = load_machine_state()
@@ -170,6 +215,7 @@ def current_state(baseline: dict) -> dict | None:
     live = read_systemd_live(baseline)
     if live is None:
         return cache  # stale beats nothing — never cache a failure as reality
+    _update_restart_series(state, live, baseline)
     state["cache"] = live
     save_machine_state(state)
     gc_told()
@@ -195,8 +241,10 @@ def load_baseline() -> dict:
         return empty
 
 
-def compute_events(state: dict, baseline: dict) -> list[dict]:
-    """Diff current state against baseline. Returns candidate events (pre-hold)."""
+def compute_events(state: dict, baseline: dict, series: dict | None = None) -> list[dict]:
+    """Diff current state against baseline. Returns candidate events (pre-hold).
+    `series` is the restart observation history from machine state — optional
+    so the pure state-diff callers and older tests are unaffected."""
     events = []
     now = time.time()
     uptime = _read_uptime()
@@ -209,7 +257,9 @@ def compute_events(state: dict, baseline: dict) -> list[dict]:
     def ignored(name: str) -> bool:
         return any(pat in name for pat in ignore)
 
-    for unit in baseline.get("units", {}):
+    budget_default = baseline.get("settings", {}).get("restart_budget", RESTART_BUDGET)
+    win_default = baseline.get("settings", {}).get("restart_window", RESTART_WINDOW)
+    for unit, cfg in baseline.get("units", {}).items():
         if ignored(unit):
             continue
         cur = units.get(unit)
@@ -223,6 +273,26 @@ def compute_events(state: dict, baseline: dict) -> list[dict]:
             # present but not running — a baseline unit is expected-running.
             # (oneshot services are inactive by nature; they belong in [timers])
             events.append({"kind": "unit_inactive", "unit": unit, "state": cur.get("active")})
+
+        # restlessness: restart-churn detection, independent of the state
+        # ladder above — a crash-loop reads active/activating forever and
+        # only the counter tells the truth. Count-over-window, never a
+        # rate division: a young series inflates a quotient, never a count.
+        if series:
+            obs = series.get(unit)
+            if obs and len(obs) >= 2:
+                budget = cfg.get("budget", budget_default) if isinstance(cfg, dict) else budget_default
+                window = cfg.get("window", win_default) if isinstance(cfg, dict) else win_default
+                cutoff = now - window
+                pts = [p for p in obs if p[0] >= cutoff]
+                if len(pts) >= 2:
+                    gain = pts[-1][1] - pts[0][1]
+                    if gain > budget:
+                        events.append({
+                            "kind": "unit_restless", "unit": unit, "count": gain,
+                            "window_min": max(1, int(window / 60)),
+                            "auto_restart": bool(cur and cur.get("sub") == "auto-restart"),
+                        })
 
     timer_grace_default = baseline.get("settings", {}).get("timer_grace", DEFAULT_TIMER_GRACE)
     for timer, cfg in baseline.get("timers", {}).items():
@@ -383,6 +453,11 @@ def render_line(events: list[dict]) -> str:
             parts.append(f"{unit} DOWN ({e.get('state', 'inactive')})")
         elif e["kind"] == "timer_missing":
             parts.append(f"{unit} MISSING")
+        elif e["kind"] == "unit_restless":
+            line = f"{unit} RESTLESS ({e['count']} restarts in {e['window_min']}m"
+            if e.get("auto_restart"):
+                line += ", currently auto-restart"
+            parts.append(line + ")")
         elif e["kind"] == "timer_missed":
             parts.append(f"{unit} missed beat (last {_fmt_age(e['last'])} ago)")
         elif e["kind"] == "recovered":
@@ -406,7 +481,8 @@ def sense(session_id: str, mode: str = "transitions") -> str:
         state = current_state(baseline)
         if state is None:
             return ""
-        events = compute_events(state, baseline)
+        series = load_machine_state().get("restart_series", {})
+        events = compute_events(state, baseline, series)
         filtered = filter_for_session(events, session_id)
         return render_line(filtered)
     except Exception:

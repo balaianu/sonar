@@ -215,3 +215,182 @@ class TestDataIntegrity(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestRestlessness(unittest.TestCase):
+    """Crash-loop detection via NRestarts churn — the failure class that
+    reads active/activating forever and is invisible to the state ladder."""
+
+    def setUp(self):
+        for f in (s.STATE_DIR / "told").glob("*.json") if (s.STATE_DIR / "told").exists() else []:
+            f.unlink()
+        if s.MACHINE_STATE.exists():
+            s.MACHINE_STATE.unlink()
+
+    def _series(self, unit, points):
+        ms = s.load_machine_state()
+        ms.setdefault("restart_series", {})[unit] = points
+        s.save_machine_state(ms)
+
+    def _looping_state(self, unit="foo.service"):
+        return state_with(units={unit: {"active": "activating", "sub": "auto-restart",
+                                        "load": "loaded", "nrestarts": 200}})
+
+    def test_fast_loop_detected(self):
+        # 10/min loop observed over 5 minutes: gain 50, way over budget 3
+        pts = [[NOW - 300, 150], [NOW - 120, 175], [NOW, 200]]
+        self._series("foo.service", pts)
+        ev = s.compute_events(self._looping_state(), baseline(units={"foo.service": {}}),
+                              s.load_machine_state()["restart_series"])
+        hits = [e for e in ev if e["kind"] == "unit_restless"]
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["count"], 50)
+        self.assertTrue(hits[0]["auto_restart"])
+
+    def test_exactly_at_budget_is_silent(self):
+        # rule is 'exceeds': gain == budget (3 by default) must not fire
+        pts = [[NOW - 300, 100], [NOW, 103]]
+        self._series("foo.service", pts)
+        ev = s.compute_events(self._looping_state(), baseline(units={"foo.service": {}}),
+                              s.load_machine_state()["restart_series"])
+        self.assertFalse(any(e["kind"] == "unit_restless" for e in ev))
+
+    def test_healthy_unit_silent(self):
+        pts = [[NOW - 300, 7], [NOW, 7]]
+        self._series("foo.service", pts)
+        ev = s.compute_events(self._looping_state(), baseline(units={"foo.service": {}}),
+                              s.load_machine_state()["restart_series"])
+        self.assertFalse(any(e["kind"] == "unit_restless" for e in ev))
+
+    def test_single_observation_cannot_fire(self):
+        self._series("foo.service", [[NOW, 14000]])
+        ev = s.compute_events(self._looping_state(), baseline(units={"foo.service": {}}),
+                              s.load_machine_state()["restart_series"])
+        self.assertFalse(any(e["kind"] == "unit_restless" for e in ev))
+
+    def test_counter_reset_discards_series(self):
+        # verified live: manual restart / clean stop / reboot reset NRestarts
+        # to zero. a decrease is operator intervention, never an event.
+        ms = {}
+        live = {"ts": NOW - 100, "units": {"foo.service": {"nrestarts": 500}}}
+        s._update_restart_series(ms, live, baseline(units={"foo.service": {}}))
+        live2 = {"ts": NOW, "units": {"foo.service": {"nrestarts": 3}}}
+        s._update_restart_series(ms, live2, baseline(units={"foo.service": {}}))
+        ser = ms["restart_series"]["foo.service"]
+        self.assertEqual(ser, [[NOW, 3]])
+
+    def test_reset_then_loop_redetects(self):
+        # after a reset the series rebuilds and the loop is still caught
+        ms = {}
+        for ts, count in [(NOW - 200, 900), (NOW - 100, 0), (NOW - 50, 5), (NOW, 11)]:
+            s._update_restart_series(ms, {"ts": ts, "units": {"foo.service": {"nrestarts": count}}},
+                                     baseline(units={"foo.service": {}}))
+        ev = s.compute_events(self._looping_state(), baseline(units={"foo.service": {}}),
+                              ms["restart_series"])
+        hits = [e for e in ev if e["kind"] == "unit_restless"]
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["count"], 11)
+
+    def test_series_pruned_to_window(self):
+        ms = {}
+        for ts, count in [(NOW - 7200, 0), (NOW - 100, 10), (NOW, 20)]:
+            s._update_restart_series(ms, {"ts": ts, "units": {"foo.service": {"nrestarts": count}}},
+                                     baseline(units={"foo.service": {}}))
+        ser = ms["restart_series"]["foo.service"]
+        self.assertTrue(all(p[0] >= NOW - 3600 for p in ser))
+        self.assertEqual(len(ser), 2)
+
+    def test_per_unit_budget_and_window_override(self):
+        # unit with a high budget tolerates churn that defaults would flag
+        pts = [[NOW - 300, 100], [NOW - 150, 110], [NOW, 130]]
+        self._series("foo.service", pts)
+        base = baseline(units={"foo.service": {"budget": 50}})
+        ev = s.compute_events(self._looping_state(), base, s.load_machine_state()["restart_series"])
+        self.assertFalse(any(e["kind"] == "unit_restless" for e in ev))
+        # and a tight window shrinks the counted span: full-window gain is 30,
+        # but the last-200s window sees only the tail (110 -> 130 = 20)
+        base2 = baseline(units={"foo.service": {"window": 200}})
+        ev2 = s.compute_events(self._looping_state(), base2, s.load_machine_state()["restart_series"])
+        hits = [e for e in ev2 if e["kind"] == "unit_restless"]
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["count"], 20)
+
+    def test_no_series_no_crash_no_event(self):
+        ev = s.compute_events(self._looping_state(), baseline(units={"foo.service": {}}), {})
+        self.assertFalse(any(e["kind"] == "unit_restless" for e in ev))
+        ev2 = s.compute_events(self._looping_state(), baseline(units={"foo.service": {}}))
+        self.assertFalse(any(e["kind"] == "unit_restless" for e in ev2))
+
+    def test_unparseable_counter_skips_series_update(self):
+        ms = {}
+        s._update_restart_series(ms, {"ts": NOW, "units": {"foo.service": {"nrestarts": None}}},
+                                 baseline(units={"foo.service": {}}))
+        self.assertNotIn("foo.service", ms.get("restart_series", {}))
+
+    def test_series_corruption_fails_soft(self):
+        ms = {"restart_series": {"foo.service": "not-a-list"}}
+        try:
+            s._update_restart_series(ms, {"ts": NOW, "units": {"foo.service": {"nrestarts": 5}}},
+                                     baseline(units={"foo.service": {}}))
+        except Exception:
+            self.fail("series corruption must never raise")
+
+    def test_removed_from_baseline_drops_series(self):
+        ms = {"restart_series": {"gone.service": [[NOW - 100, 1]]}}
+        s._update_restart_series(ms, {"ts": NOW, "units": {}}, baseline(units={}))
+        self.assertNotIn("gone.service", ms.get("restart_series", {}))
+
+    def test_rendering_shape(self):
+        line = s.render_line([{"kind": "unit_restless", "unit": "daimon.service", "count": 212,
+                               "window_min": 60, "auto_restart": True}])
+        self.assertIn("daimon.service RESTLESS (212 restarts in 60m, currently auto-restart)", line)
+        line2 = s.render_line([{"kind": "unit_restless", "unit": "x.service", "count": 5,
+                                "window_min": 60, "auto_restart": False}])
+        self.assertIn("x.service RESTLESS (5 restarts in 60m)", line2)
+        self.assertNotIn("auto-restart)", line2)
+
+    def test_restless_flows_through_lifecycle(self):
+        # the event kind participates in hold/announce/recovery like any other
+        pts = [[NOW - 300, 150], [NOW, 200]]
+        self._series("foo.service", pts)
+        base = baseline(units={"foo.service": {}})
+        st = self._looping_state()
+        ser = s.load_machine_state()["restart_series"]
+        ev = s.compute_events(st, base, ser)
+        out = s.filter_for_session(ev, "sessR")
+        self.assertEqual(out, [])  # hold
+        ms = s.load_machine_state()
+        for k in ms.get("confirmed", {}):
+            ms["confirmed"][k]["first"] = NOW - 400
+        s.save_machine_state(ms)
+        out = s.filter_for_session(ev, "sessR")
+        self.assertTrue(any(e["kind"] == "unit_restless" for e in out))
+        # quiet window: counts stop climbing, event stops, recovery flows
+        quiet = state_with(units={"foo.service": {"active": "active", "sub": "running",
+                                                  "load": "loaded", "nrestarts": 200}})
+        ev2 = s.compute_events(quiet, base, {})
+        s.filter_for_session(ev2, "prime")
+        out2 = s.filter_for_session(ev2, "sessR")
+        self.assertTrue(any(e["kind"] == "recovered" for e in out2))
+
+    def test_end_to_end_through_current_state(self):
+        # series is maintained only on fresh reads through the real cache path
+        base = baseline(units={"foo.service": {}})
+        counts = iter([10, 30])
+        orig = s.read_systemd_live
+        s.read_systemd_live = lambda b: {"ts": time.time(), "timers": {},
+                                         "units": {"foo.service": {"nrestarts": next(counts)}}}
+        try:
+            if s.MACHINE_STATE.exists():
+                s.MACHINE_STATE.unlink()
+            s.current_state(base)  # fresh read 1
+            ms = s.load_machine_state()
+            # force cache expiry so read 2 is fresh
+            ms["cache"]["ts"] = time.time() - s.CACHE_TTL - 1
+            s.save_machine_state(ms)
+            s.current_state(base)  # fresh read 2
+            ser = s.load_machine_state().get("restart_series", {}).get("foo.service", [])
+            self.assertEqual(len(ser), 2)
+            self.assertEqual(ser[-1][1], 30)
+        finally:
+            s.read_systemd_live = orig
