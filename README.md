@@ -31,7 +31,7 @@ Why the agent as consumer at all, when a five-line cron job with `notify-send` e
 
 One deliberate asymmetry: bad news waits, good news doesn't. A new condition must persist for at least five minutes before it is announced — boot flicker and one-shot restarts never reach you. A *sustained* crash-loop is not noise, though: it is exactly what the restlessness detector reports. Because detection rides a five-minute cache cycle, a failure can take up to ten minutes to surface. Recovery announces immediately.
 
-What it does not detect, honestly: a service that is running but deadlocked internally is invisible to systemd, and therefore to Sonar — hung-but-alive detection is out of scope. A slow crash-loop below the budget rate (one crash an hour, say) stays under the restlessness threshold by design: a service up 59 minutes in 60 is degraded, not deaf, and per-unit `budget`/`window` keys exist for services where the slow shape matters. Operator intervention never accumulates — a manual restart resets the counter, so hands-on debugging cannot false-fire.
+What it does not detect, honestly: a service that is running but deadlocked internally is invisible to systemd, and therefore to Sonar — hung-but-alive detection is out of scope. Two restlessness edges, stated plainly: a counter reset that re-climbs past the last observation before the next read is undetectable (the gain undercounts — the conservative direction), and detection needs at least two fresh reads inside the window, so windows shorter than roughly twice the cache TTL can never fire. A slow crash-loop below the budget rate (one crash an hour, say) stays under the restlessness threshold by design: a service up 59 minutes in 60 is degraded, not deaf, and per-unit `budget`/`window` keys exist for services where the slow shape matters. Operator intervention never accumulates — a manual restart resets the counter, so hands-on debugging cannot false-fire.
 
 ## What it never does
 
@@ -157,6 +157,11 @@ Environment variables, all optional:
 | `SONAR_RESEND_INTERVAL` | `14400` | seconds before a persistent condition is re-announced within a session (4h — same-day reminders) |
 | `SONAR_TOLD_TTL_DAYS` | `14` | days before an untouched per-session told-file is reaped |
 | `SONAR_STATE_DIR` | `~/.local/state/sonar` | evidence: cache, confirmations, told-state |
+| `SONAR_RECOVERY_KEEP` | `86400` | seconds a cleared condition is retained so every session gets its all-clear |
+
+Machine-level defaults can also live in the baseline's `[settings]` table as `restart_budget` / `restart_window` (and `boot_grace` / `timer_grace`); per-unit `budget` / `window` keys override them for individual units.
+
+**Trust assumptions, stated once:** the baseline file is operator-curated input and its unit names are passed to `systemctl` as argv (after a `--` separator, so they can never read as options). All sessions on the machine share one machine-state file and one prompt channel — a same-user process that can write the state file can influence what sessions read. Requires systemd v235+ for restlessness detection (the `NRestarts` property); on older systemd the feature is silently absent, everything else works.
 | `SONAR_CONFIG_DIR` | `~/.config/sonar` | intent: the baseline |
 
 ## Platform support

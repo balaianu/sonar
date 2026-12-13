@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import os
 import subprocess
 import time
@@ -34,6 +35,16 @@ RESEND_INTERVAL = _env_int("SONAR_RESEND_INTERVAL", 4 * 3600)
 RECOVERY_KEEP = _env_int("SONAR_RECOVERY_KEEP", 24 * 3600)
 RESTART_BUDGET = _env_int("SONAR_RESTART_BUDGET", 3)
 RESTART_WINDOW = _env_int("SONAR_RESTART_WINDOW", 3600)
+
+
+def _num(value, default):
+    """Coerce a baseline numeric key. A wrong-typed hand-edit degrades to the
+    default for that unit — it must never raise into the sense."""
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, (int, float)) and value > 0:
+        return value
+    return default
 
 
 def _read_uptime() -> float:
@@ -73,18 +84,27 @@ def read_systemd_live(baseline: dict) -> dict | None:
     read must never masquerade as an empty system."""
     units_wanted = sorted(baseline.get("units", {}))
     timers_wanted = sorted(baseline.get("timers", {}))
-    names = units_wanted + timers_wanted
+    # empty/whitespace names can never be units; filtering them keeps one
+    # hand-edit typo from poisoning the batched call for everything else
+    names = [n for n in units_wanted + timers_wanted if n and n.strip()]
     if not names:
         return {"ts": time.time(), "units": {}, "timers": {}}
     try:
         out = subprocess.run(
-            ["systemctl", "--user", "--no-pager", "show", *names,
-             "-p", "Id,LoadState,ActiveState,SubState,NextElapseUSecRealtime,LastTriggerUSec,NRestarts"],
+            ["systemctl", "--user", "--no-pager", "show",
+             "-p", "Id,LoadState,ActiveState,SubState,NextElapseUSecRealtime,LastTriggerUSec,NRestarts",
+             "--", *names],
             capture_output=True, text=True, timeout=15,
         )
     except Exception:
         return None
-    if out.returncode != 0:
+    # rc!=0 with empty output means the read itself failed (no manager, no
+    # systemctl) — never masquerade that as an empty system. but rc!=0 WITH
+    # parseable output is the invalid-unit-name case: systemctl prints the
+    # valid units fine and errors on the bad one. partial truth beats total
+    # blindness — the typo'd entry surfaces as MISSING instead of taking
+    # every healthy unit down with it.
+    if out.returncode != 0 and "Id=" not in out.stdout:
         return None
 
     units: dict[str, dict] = {}
@@ -99,8 +119,9 @@ def read_systemd_live(baseline: dict) -> dict | None:
         if not uid:
             continue
         if uid in units_wanted:
+            raw_nr = props.get("NRestarts")
             try:
-                nrestarts = int(props.get("NRestarts") or 0)
+                nrestarts = int(raw_nr) if raw_nr not in (None, "") else None
             except (TypeError, ValueError):
                 nrestarts = None
             units[uid] = {
@@ -151,15 +172,26 @@ def save_machine_state(state: dict) -> None:
 
 
 def gc_told() -> None:
-    """Reap told files older than TOLD_TTL_DAYS. Amortized, cheap, never fatal."""
-    told_dir = STATE_DIR / "told"
-    if not told_dir.is_dir():
-        return
+    """Reap told files older than TOLD_TTL_DAYS, plus orphaned atomic-write
+    tmp files (a hook killed between write and replace leaves one behind).
+    Amortized, cheap, never fatal."""
     cutoff = time.time() - TOLD_TTL_DAYS * 86400
+    told_dir = STATE_DIR / "told"
     try:
-        for f in told_dir.iterdir():
+        if told_dir.is_dir():
+            for f in told_dir.iterdir():
+                try:
+                    if f.stat().st_mtime < cutoff:
+                        f.unlink()
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    try:
+        tmp_cutoff = time.time() - 3600
+        for f in STATE_DIR.glob("*.tmp"):
             try:
-                if f.stat().st_mtime < cutoff:
+                if f.stat().st_mtime < tmp_cutoff:
                     f.unlink()
             except Exception:
                 pass
@@ -190,13 +222,23 @@ def _update_restart_series(machine_state: dict, live: dict, baseline: dict) -> N
             count = cur.get("nrestarts")
             if count is None:
                 continue
-            window = cfg.get("window", win_default) if isinstance(cfg, dict) else win_default
+            window = _num(cfg.get("window", win_default), win_default) if isinstance(cfg, dict) else win_default
             series = series_all.get(unit, [])
+            # a corrupt/poisoned series must never break the sense: wrong-shaped
+            # data is discarded wholesale and the series self-heals from scratch
+            if not isinstance(series, list) or any(
+                    not isinstance(p, list) or len(p) != 2
+                    or not isinstance(p[0], (int, float)) or not isinstance(p[1], (int, float))
+                    for p in series):
+                series = []
             if series and count < series[-1][1]:
                 series = []
             series.append([now, count])
             cutoff = now - window
             series = [p for p in series if p[0] >= cutoff]
+            # structural count cap — pruning is time-based, but a huge
+            # baseline-controlled window must not mean unbounded growth
+            series = series[-1024:]
             series_all[unit] = series
         for unit in list(series_all):
             if unit not in baseline.get("units", {}):
@@ -210,7 +252,7 @@ def current_state(baseline: dict) -> dict | None:
     state = load_machine_state()
     cache = state.get("cache")
     now = time.time()
-    if cache and now - cache.get("ts", 0) < CACHE_TTL:
+    if cache and 0 <= now - cache.get("ts", 0) < CACHE_TTL:
         return cache
     live = read_systemd_live(baseline)
     if live is None:
@@ -280,19 +322,34 @@ def compute_events(state: dict, baseline: dict, series: dict | None = None) -> l
         # rate division: a young series inflates a quotient, never a count.
         if series:
             obs = series.get(unit)
-            if obs and len(obs) >= 2:
-                budget = cfg.get("budget", budget_default) if isinstance(cfg, dict) else budget_default
-                window = cfg.get("window", win_default) if isinstance(cfg, dict) else win_default
-                cutoff = now - window
-                pts = [p for p in obs if p[0] >= cutoff]
-                if len(pts) >= 2:
-                    gain = pts[-1][1] - pts[0][1]
-                    if gain > budget:
-                        events.append({
-                            "kind": "unit_restless", "unit": unit, "count": gain,
-                            "window_min": max(1, int(window / 60)),
-                            "auto_restart": bool(cur and cur.get("sub") == "auto-restart"),
-                        })
+            # defensive: state-file content is trusted-ish, never verified.
+            # a malformed entry skips this unit — it must never raise into
+            # the sense and blind every other condition with it
+            if isinstance(obs, list) and len(obs) >= 2:
+                try:
+                    pts_all = [[float(p[0]), int(p[1])] for p in obs
+                               if isinstance(p, list) and len(p) == 2]
+                except (TypeError, ValueError):
+                    pts_all = []
+                budget = _num(cfg.get("budget", budget_default), budget_default) if isinstance(cfg, dict) else budget_default
+                window = _num(cfg.get("window", win_default), win_default) if isinstance(cfg, dict) else win_default
+                # the window anchors at the LATEST OBSERVATION, not at now —
+                # between fresh reads the series is frozen, and a sliding
+                # wall-clock cutoff saws the gain down below budget and back
+                # (flapping at marginal rates), then ages everything out
+                # under sustained read failure (false recovery). anchoring
+                # makes restlessness freeze exactly like the state ladder.
+                if len(pts_all) >= 2:
+                    cutoff = pts_all[-1][0] - window
+                    pts = [p for p in pts_all if p[0] >= cutoff]
+                    if len(pts) >= 2:
+                        gain = pts[-1][1] - pts[0][1]
+                        if gain > budget:
+                            events.append({
+                                "kind": "unit_restless", "unit": unit, "count": gain,
+                                "window_min": max(1, int(window / 60)),
+                                "auto_restart": bool(cur and cur.get("sub") == "auto-restart"),
+                            })
 
     timer_grace_default = baseline.get("settings", {}).get("timer_grace", DEFAULT_TIMER_GRACE)
     for timer, cfg in baseline.get("timers", {}).items():
@@ -441,16 +498,27 @@ def _fmt_age(ts: float) -> str:
     return f"{mins // 1440}d"
 
 
+def _clean(text) -> str:
+    """State-derived and baseline-derived strings render into agent sessions.
+    Control characters (newlines especially) must never survive into the
+    prompt channel — they are stripped, not escaped, because these fields
+    are systemd enums and unit names: printable-or-nothing."""
+    return "".join(c for c in str(text) if c.isprintable())[:200]
+
+
 def render_line(events: list[dict]) -> str:
     parts = []
+    seen_recoveries = set()
     for e in events:
-        unit = e["unit"]
+        unit = _clean(e["unit"])
         if e["kind"] == "unit_failed":
             parts.append(f"{unit} FAILED")
         elif e["kind"] == "unit_missing":
             parts.append(f"{unit} MISSING")
         elif e["kind"] == "unit_inactive":
-            parts.append(f"{unit} DOWN ({e.get('state', 'inactive')})")
+            raw_state = str(e.get("state", "inactive"))
+            state_txt = raw_state if re.fullmatch(r"[a-z-]+", raw_state) else "invalid-state"
+            parts.append(f"{unit} DOWN ({state_txt})")
         elif e["kind"] == "timer_missing":
             parts.append(f"{unit} MISSING")
         elif e["kind"] == "unit_restless":
@@ -461,7 +529,11 @@ def render_line(events: list[dict]) -> str:
         elif e["kind"] == "timer_missed":
             parts.append(f"{unit} missed beat (last {_fmt_age(e['last'])} ago)")
         elif e["kind"] == "recovered":
-            parts.append(f"{unit} recovered")
+            # two kinds clearing in the same cycle must not print the same
+            # token twice — one recovery per unit per line is the truth
+            if unit not in seen_recoveries:
+                parts.append(f"{unit} recovered")
+                seen_recoveries.add(unit)
     if not parts:
         return ""
     return "[service-state] " + " · ".join(parts)
