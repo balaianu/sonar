@@ -305,8 +305,9 @@ def _update_job_outcomes(machine_state: dict, live: dict, baseline: dict) -> Non
     """Last terminal outcome per baseline timer's job. Append-on-terminal,
     never on transient: Result resets to success the moment a new run starts,
     so a run in progress erases the very evidence the memory exists to keep.
-    `systemctl reset-failed` lands here as inactive+success with no new run —
-    recorded as success deliberately: the operator acknowledged the failure."""
+    `systemctl reset-failed` lands here as inactive+success WITH its run
+    timestamp — recorded as success deliberately: the operator acknowledged
+    the failure."""
     try:
         timers_live = live.get("timers", {})
         now = live.get("ts", time.time())
@@ -314,15 +315,26 @@ def _update_job_outcomes(machine_state: dict, live: dict, baseline: dict) -> Non
         if not isinstance(outcomes, dict):
             outcomes = {}
             machine_state["job_outcomes"] = outcomes
-        for timer in baseline.get("timers", {}):
+        grace_default = _num(baseline.get("settings", {}).get("timer_grace", DEFAULT_TIMER_GRACE), DEFAULT_TIMER_GRACE)
+        for timer, cfg in baseline.get("timers", {}).items():
             t = timers_live.get(timer)
             job = t.get("job") if isinstance(t, dict) else None
             if not isinstance(job, dict):
                 continue
-            # active/exited is terminal (RemainAfterExit=yes); every other
-            # activating/active shape is a run in progress
+            # a job active/running past the timer grace is a healthy
+            # long-runner, not last night's failure — the memory must be
+            # corrected HERE at the write path: compute-time-only aging would
+            # leave the stale result in memory, and a reboot (no run evidence,
+            # memory answers) would resurrect a failure already recovered from
             if job.get("active") in ("activating", "active") and job.get("sub") != "exited":
-                continue  # transient — never overwrite terminal truth
+                oc = outcomes.get(timer)
+                run_start = job.get("run_start")
+                if (job.get("active") == "active" and run_start
+                        and isinstance(oc, dict) and oc.get("result") not in (None, "", "success")):
+                    grace = _num(cfg.get("grace", grace_default), grace_default) if isinstance(cfg, dict) else grace_default
+                    if now - run_start > grace:
+                        outcomes[timer] = {"result": "success", "ts": now, "job": t.get("job_name", "")}
+                continue  # transient otherwise — never overwrite terminal truth
             result = job.get("result") or ""
             if not result:
                 continue  # never ran — nothing to remember
@@ -360,7 +372,8 @@ def current_state(baseline: dict) -> dict | None:
             lt = live.get("timers", {}).get(timer)
             ct = cache.get("timers", {}).get(timer)
             if (isinstance(lt, dict) and lt.get("job") is None
-                    and isinstance(ct, dict) and isinstance(ct.get("job"), dict)):
+                    and isinstance(ct, dict) and isinstance(ct.get("job"), dict)
+                    and lt.get("job_name") == ct.get("job_name")):
                 lt["job"] = ct["job"]
     _update_restart_series(state, live, baseline)
     _update_job_outcomes(state, live, baseline)
@@ -527,16 +540,8 @@ def compute_events(state: dict, baseline: dict, series: dict | None = None, outc
                                    "elapsed_h": round((now - run_start) / 3600, 1)})
                 oc = outcomes.get(timer) if isinstance(outcomes, dict) else None
                 if isinstance(oc, dict) and oc.get("result") not in (None, "", "success"):
-                    # a job already active/running past the timer grace is a
-                    # healthy long-runner, not last night's failure — Type=simple
-                    # is the default and many backup jobs use it, so the memory
-                    # must eventually stop speaking for them
-                    grace = _num(cfg.get("grace", timer_grace_default), timer_grace_default) if isinstance(cfg, dict) else timer_grace_default
-                    stale = (job.get("active") == "active" and run_start
-                             and now - run_start > grace)
-                    if not stale:
-                        events.append({"kind": "timer_job_failed", "unit": timer,
-                                       "job": oc.get("job") or jobname, "result": oc.get("result")})
+                    events.append({"kind": "timer_job_failed", "unit": timer,
+                                   "job": oc.get("job") or jobname, "result": oc.get("result")})
             else:
                 # terminal — live Result is authoritative when a run is in
                 # evidence. success without any run evidence (the fresh-boot

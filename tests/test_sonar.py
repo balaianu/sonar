@@ -983,17 +983,43 @@ class TestFalseRecoveryGuards(unittest.TestCase):
         self.assertEqual(ms["job_outcomes"]["b.timer"]["result"], "success")
 
     def test_r3_healthy_daemon_failure_ages_out_after_grace(self):
+        # the full sequence per review: fail, daemon past grace, reboot, quiet
         base = baseline(timers={"b.timer": {"grace": 3600}})
         outcomes = {"b.timer": {"result": "exit-code", "ts": NOW - 3 * 86400, "job": "b.service"}}
-        # 2h into a run with grace 1h: failure still reported (within grace it
-        # may yet be the same failing job)
+        # within grace the failure is still reported — it may yet be the same job
         young = state_with(timers={"b.timer": timer("active", "waiting",
                                                     jb=job("active", "running", "success", run_start=NOW - 1800))})
         ev_young = s.compute_events(young, base, {}, outcomes)
         self.assertTrue(any(e["kind"] == "timer_job_failed" for e in ev_young))
-        # 3 days running: a healthy long-runner, not last night's failure
-        old = state_with(timers={"b.timer": timer("active", "waiting",
-                                                  jb=job("active", "running", "success", run_start=NOW - 3 * 86400))})
-        ev_old = s.compute_events(old, base, {}, outcomes)
-        self.assertFalse(any(e["kind"] == "timer_job_failed" for e in ev_old),
-                         "a daemon running far past grace must not wear a stale failure forever")
+        # past grace the WRITE PATH corrects the memory — the aging is not
+        # compute-time-only, or a reboot would resurrect it
+        ms = {"job_outcomes": dict(outcomes)}
+        live_old = {"ts": NOW, "units": {}, "timers": {"b.timer": timer(
+            "active", "waiting", jb=job("active", "running", "success", run_start=NOW - 3 * 86400))}}
+        s._update_job_outcomes(ms, live_old, base)
+        self.assertEqual(ms["job_outcomes"]["b.timer"]["result"], "success",
+                         "a daemon running far past grace must correct the memory at the write path")
+        # reboot shape: no run evidence, memory answers — and the answer is success
+        bootfresh = state_with(timers={"b.timer": timer("active", "waiting",
+                                                        jb=job("inactive", "dead", "success", run_start=None))})
+        ev_boot = s.compute_events(bootfresh, base, {}, ms["job_outcomes"])
+        self.assertFalse(any(e["kind"] == "timer_job_failed" for e in ev_boot),
+                         "fail, daemon past grace, reboot — must end quiet")
+
+    def test_carry_forward_skipped_when_job_name_changed(self):
+        # a user editing Unit= must not inherit the old job's record
+        cached = {"ts": NOW - 400, "units": {},
+                  "timers": {"b.timer": timer("active", "waiting", jb=job("failed", "failed", "exit-code"))}}
+        s.save_machine_state({"cache": cached})
+        degraded_timer = timer("active", "waiting", jb=None)
+        del degraded_timer["job"]
+        degraded_timer["job_name"] = "renamed.service"  # user edited Unit=
+        degraded = {"ts": NOW, "units": {}, "timers": {"b.timer": degraded_timer}}
+        orig_read = s.read_systemd_live
+        s.read_systemd_live = lambda b: degraded
+        try:
+            state = s.current_state(baseline(timers={"b.timer": {}}))
+        finally:
+            s.read_systemd_live = orig_read
+        self.assertNotIn("job", state["timers"]["b.timer"],
+                         "a changed Unit= must not wear the previous job's record")
