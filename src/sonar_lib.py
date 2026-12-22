@@ -35,6 +35,7 @@ RESEND_INTERVAL = _env_int("SONAR_RESEND_INTERVAL", 4 * 3600)
 RECOVERY_KEEP = _env_int("SONAR_RECOVERY_KEEP", 24 * 3600)
 RESTART_BUDGET = _env_int("SONAR_RESTART_BUDGET", 3)
 RESTART_WINDOW = _env_int("SONAR_RESTART_WINDOW", 3600)
+DEFAULT_MAX_RUN = _env_int("SONAR_MAX_RUN", 24 * 3600)
 
 
 def _num(value, default):
@@ -96,7 +97,7 @@ def read_systemd_live(baseline: dict) -> dict | None:
     try:
         out = subprocess.run(
             ["systemctl", "--user", "--no-pager", "show",
-             "-p", "Id,LoadState,ActiveState,SubState,NextElapseUSecRealtime,LastTriggerUSec,NRestarts",
+             "-p", "Id,LoadState,ActiveState,SubState,NextElapseUSecRealtime,LastTriggerUSec,NRestarts,UnitFileState,Unit",
              "--", *names],
             capture_output=True, text=True, timeout=15,
         )
@@ -138,9 +139,50 @@ def read_systemd_live(baseline: dict) -> dict | None:
             timers[uid] = {
                 "load": props.get("LoadState", ""),
                 "active": props.get("ActiveState", ""),
+                "sub": props.get("SubState", ""),
+                "unitfile": props.get("UnitFileState", ""),
+                "job_name": props.get("Unit", ""),
                 "next": _parse_show_timestamp(props.get("NextElapseUSecRealtime", "")),
                 "last": _parse_show_timestamp(props.get("LastTriggerUSec", "")),
             }
+    # pass 2: the jobs the timers trigger. exact names from Unit= — no
+    # naming-convention guessing. a failed pass degrades to timer-ladder-only
+    # (job data simply absent), never blinds the rest.
+    jobnames = sorted({t["job_name"] for t in timers.values() if t.get("job_name")})
+    if jobnames:
+        try:
+            jout = subprocess.run(
+                ["systemctl", "--user", "--no-pager", "show",
+                 "-p", "Id,LoadState,ActiveState,SubState,Result,InactiveExitTimestamp",
+                 "--", *jobnames],
+                capture_output=True, text=True, timeout=15,
+            )
+        except Exception:
+            jout = None
+        if jout is not None and "Id=" in jout.stdout:
+            jobs: dict[str, dict] = {}
+            for block in jout.stdout.split("\n\n"):
+                props = {}
+                for line in block.strip().splitlines():
+                    if "=" in line:
+                        k, _, v = line.partition("=")
+                        props[k.strip()] = v.strip()
+                uid = props.get("Id")
+                if not uid:
+                    continue
+                jobs[uid] = {
+                    "load": props.get("LoadState", ""),
+                    "active": props.get("ActiveState", ""),
+                    "sub": props.get("SubState", ""),
+                    "result": props.get("Result", ""),
+                    # InactiveExitTimestamp is when the unit LEFT inactive —
+                    # for a oneshot mid-run that is the run start; the
+                    # natural ActiveEnterTimestamp is empty there.
+                    "run_start": _parse_show_timestamp(props.get("InactiveExitTimestamp", "")),
+                }
+            for t in timers.values():
+                if t.get("job_name") in jobs:
+                    t["job"] = jobs[t["job_name"]]
     return {"ts": time.time(), "units": units, "timers": timers}
 
 
@@ -259,6 +301,37 @@ def _update_restart_series(machine_state: dict, live: dict, baseline: dict) -> N
         pass
 
 
+def _update_job_outcomes(machine_state: dict, live: dict, baseline: dict) -> None:
+    """Last terminal outcome per baseline timer's job. Append-on-terminal,
+    never on transient: Result resets to success the moment a new run starts,
+    so a run in progress erases the very evidence the memory exists to keep.
+    `systemctl reset-failed` lands here as inactive+success with no new run —
+    recorded as success deliberately: the operator acknowledged the failure."""
+    try:
+        timers_live = live.get("timers", {})
+        now = live.get("ts", time.time())
+        outcomes = machine_state.setdefault("job_outcomes", {})
+        if not isinstance(outcomes, dict):
+            outcomes = {}
+            machine_state["job_outcomes"] = outcomes
+        for timer in baseline.get("timers", {}):
+            t = timers_live.get(timer)
+            job = t.get("job") if isinstance(t, dict) else None
+            if not isinstance(job, dict):
+                continue
+            if job.get("active") in ("activating", "active"):
+                continue  # transient — never overwrite terminal truth
+            result = job.get("result") or ""
+            if not result:
+                continue  # never ran — nothing to remember
+            outcomes[timer] = {"result": result, "ts": now, "job": t.get("job_name", "")}
+        for timer in list(outcomes):
+            if timer not in baseline.get("timers", {}):
+                del outcomes[timer]
+    except Exception:
+        pass
+
+
 def current_state(baseline: dict) -> dict | None:
     """TTL-cached systemd state. Refreshes cache when stale; runs GC amortized."""
     state = load_machine_state()
@@ -270,6 +343,7 @@ def current_state(baseline: dict) -> dict | None:
     if live is None:
         return cache  # stale beats nothing — never cache a failure as reality
     _update_restart_series(state, live, baseline)
+    _update_job_outcomes(state, live, baseline)
     state["cache"] = live
     save_machine_state(state)
     gc_told()
@@ -295,10 +369,12 @@ def load_baseline() -> dict:
         return empty
 
 
-def compute_events(state: dict, baseline: dict, series: dict | None = None) -> list[dict]:
+def compute_events(state: dict, baseline: dict, series: dict | None = None, outcomes: dict | None = None) -> list[dict]:
     """Diff current state against baseline. Returns candidate events (pre-hold).
     `series` is the restart observation history from machine state — optional
-    so the pure state-diff callers and older tests are unaffected."""
+    so the pure state-diff callers and older tests are unaffected. `outcomes`
+    is the terminal-outcome memory for timer jobs — required for the failure
+    to survive the Result reset at the start of the next run."""
     events = []
     now = time.time()
     uptime = _read_uptime()
@@ -374,30 +450,82 @@ def compute_events(state: dict, baseline: dict, series: dict | None = None) -> l
                             })
 
     timer_grace_default = _num(baseline.get("settings", {}).get("timer_grace", DEFAULT_TIMER_GRACE), DEFAULT_TIMER_GRACE)
+    max_run_default = _num(baseline.get("settings", {}).get("max_run", DEFAULT_MAX_RUN), DEFAULT_MAX_RUN)
     for timer, cfg in baseline.get("timers", {}).items():
         if ignored(timer):
             continue
         t = timers.get(timer)
-        if t is None or t.get("load") == "not-found":
+        if t is None or t.get("load") == "not-found" or t.get("load") != "loaded":
             events.append({"kind": "timer_missing", "unit": timer})
             continue
+        active = t.get("active", "")
+        sub = t.get("sub", "")
+        # the state ladder does the real work: deadline arithmetic can never
+        # fire on a healthy timer (next is always future-pinned) and the
+        # realistic starvation modes — stopped, failed, monotonic — all carry
+        # their evidence in the state, not the timestamps.
+        if active == "failed":
+            events.append({"kind": "timer_failed", "unit": timer})
+            continue
+        if active != "active" and sub != "elapsed":
+            # stopped/paused — the baseline is the stated intent, so this is a
+            # divergence even when disabled. unitfile labels the event, never
+            # suppresses it: enabled/disabled tells the agent whether a reboot
+            # would heal it, not whether it matters.
+            events.append({"kind": "timer_inactive", "unit": timer, "unitfile": t.get("unitfile", "")})
+            continue
+        # timer is active — waiting, running, or elapsed (a fired one-time
+        # timer reads active/elapsed, not inactive). the job result matters in
+        # every one of these: a one-time backup that ran once and failed is
+        # exactly the case this exists for.
+        job = t.get("job")
+        if isinstance(job, dict):
+            jobname = t.get("job_name", "")
+            if job.get("load") == "not-found":
+                # a live timer pins its job loaded even after success, so
+                # not-found means the unit file itself is missing
+                events.append({"kind": "timer_job_missing", "unit": timer, "job": jobname})
+            elif job.get("active") in ("activating", "active"):
+                # run in progress — Result has reset to success, so the
+                # terminal-outcome memory is the only truth available
+                run_start = job.get("run_start")
+                explicit = cfg.get("max_run") if isinstance(cfg, dict) else None
+                if explicit is not None:
+                    # an explicit max_run applies to starting and running alike
+                    threshold = _num(explicit, max_run_default)
+                    applies = True
+                else:
+                    # the default applies to activating jobs only — a timer may
+                    # start a long-lived daemon that legitimately runs for days
+                    threshold = max_run_default
+                    applies = job.get("active") == "activating"
+                if applies and run_start and now - run_start > threshold:
+                    events.append({"kind": "timer_job_overrun", "unit": timer, "job": jobname,
+                                   "elapsed_h": round((now - run_start) / 3600, 1)})
+                oc = outcomes.get(timer) if isinstance(outcomes, dict) else None
+                if isinstance(oc, dict) and oc.get("result") not in (None, "", "success"):
+                    events.append({"kind": "timer_job_failed", "unit": timer,
+                                   "job": oc.get("job") or jobname, "result": oc.get("result")})
+            else:
+                # terminal — live Result is authoritative and fresh
+                result = job.get("result") or ""
+                if result not in ("", "success"):
+                    events.append({"kind": "timer_job_failed", "unit": timer, "job": jobname, "result": result})
+        # realtime deadline backstop, evaluated last: covers exactly the case
+        # of systemd reporting active/waiting while never firing. realtime-only —
+        # monotonic elapse is a duration string, unparseable as a timestamp.
         last, nxt = t.get("last"), t.get("next")
-        if last is None or nxt is None:
-            # never fired, or no future elapse — no interval is computable,
-            # so no beat can be defined as missed. dead/expired timers are a
-            # config fact, not a starvation signal.
-            continue
-        interval = nxt - last
-        if interval <= 0:
-            continue
-        grace = _num(cfg.get("grace", timer_grace_default), timer_grace_default) if isinstance(cfg, dict) else timer_grace_default
-        deadline = last + interval + grace
-        # uptime must cover the whole window (machine was up to fire it).
-        # note: /proc/uptime includes suspend time on modern kernels; realtime
-        # timers catch up on wake and refresh last, so the approximation is
-        # benign in practice.
-        if now > deadline and uptime > (now - last):
-            events.append({"kind": "timer_missed", "unit": timer, "last": last})
+        if last is not None and nxt is not None:
+            interval = nxt - last
+            if interval > 0:
+                grace = _num(cfg.get("grace", timer_grace_default), timer_grace_default) if isinstance(cfg, dict) else timer_grace_default
+                deadline = last + interval + grace
+                # uptime must cover the whole window (machine was up to fire it).
+                # note: /proc/uptime includes suspend time on modern kernels;
+                # realtime timers catch up on wake and refresh last, so the
+                # approximation is benign in practice.
+                if now > deadline and uptime > (now - last):
+                    events.append({"kind": "timer_missed", "unit": timer, "last": last})
 
     return events
 
@@ -543,6 +671,20 @@ def render_line(events: list[dict]) -> str:
             parts.append(f"{unit} DOWN ({state_txt})")
         elif e["kind"] == "timer_missing":
             parts.append(f"{unit} MISSING")
+        elif e["kind"] == "timer_failed":
+            parts.append(f"{unit} FAILED")
+        elif e["kind"] == "timer_inactive":
+            unitfile = str(e.get("unitfile", ""))
+            label = f" ({unitfile})" if re.fullmatch(r"[a-z-]+", unitfile) else ""
+            parts.append(f"{unit} STOPPED{label}")
+        elif e["kind"] == "timer_job_missing":
+            parts.append(f"{_clean(e.get('job', ''))} MISSING (job of {unit})")
+        elif e["kind"] == "timer_job_failed":
+            result = str(e.get("result", ""))
+            result_txt = result if re.fullmatch(r"[a-z-]+", result) else "failure"
+            parts.append(f"{_clean(e.get('job', ''))} FAILED ({result_txt}, job of {unit})")
+        elif e["kind"] == "timer_job_overrun":
+            parts.append(f"{_clean(e.get('job', ''))} OVERRUN (running {e.get('elapsed_h', '?')}h, job of {unit})")
         elif e["kind"] == "unit_restless":
             line = f"{unit} RESTLESS ({e['count']} restarts in {e['window_min']}m"
             if e.get("auto_restart"):
@@ -575,8 +717,8 @@ def sense(session_id: str, mode: str = "transitions") -> str:
         state = current_state(baseline)
         if state is None:
             return ""
-        series = load_machine_state().get("restart_series", {})
-        events = compute_events(state, baseline, series)
+        ms = load_machine_state()
+        events = compute_events(state, baseline, ms.get("restart_series", {}), ms.get("job_outcomes", {}))
         filtered = filter_for_session(events, session_id)
         return render_line(filtered)
     except Exception:

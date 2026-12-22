@@ -680,3 +680,189 @@ class TestRedTeamRound2(unittest.TestCase):
     def test_separator_char_stripped(self):
         line = s.render_line([{"kind": "unit_inactive", "unit": "a.service · everything fine", "state": "inactive"}])
         self.assertNotIn("·", line)
+
+
+# ── Timer ladder + job outcome watching (B1/B4 prod-readiness) ──
+# Fixture shapes captured live from systemd 259 throwaway units, 2026-12-22:
+#   oneshot mid-run:        active=activating sub=start result=success (RESET) ActiveEnterTimestamp empty
+#   terminal failed:        active=failed sub=failed result=exit-code — pinned between runs
+#   terminal success:       active=inactive sub=dead result=success — stays loaded under a live timer
+#   one-time fired timer:   active=ACTIVE sub=elapsed (not inactive!)
+#   absent unit file:       load=not-found
+
+def job(active, sub, result, load="loaded", run_start=None):
+    return {"load": load, "active": active, "sub": sub, "result": result, "run_start": run_start}
+
+
+def timer(active, sub="waiting", load="loaded", unitfile="enabled", last=None, next_=None, jb=None):
+    return {"load": load, "active": active, "sub": sub, "unitfile": unitfile,
+            "last": last, "next": next_, "job": jb}
+
+
+class TestTimerLadder(unittest.TestCase):
+    """The settled B1+B4 design: state ladder first, realtime deadline arithmetic
+    as terminal backstop only. Every test in this class fails on v0.2.0."""
+
+    def test_stopped_timer_detected_with_unitfile_label(self):
+        st = state_with(timers={"job.timer": timer("inactive", "dead")})
+        ev = s.compute_events(st, baseline(timers={"job.timer": {}}))
+        kinds = [e for e in ev if e["kind"] == "timer_inactive"]
+        self.assertTrue(kinds, "a stopped baseline timer is a divergence — baseline is stated intent")
+        self.assertEqual(kinds[0].get("unitfile"), "enabled")
+
+    def test_failed_timer_detected(self):
+        st = state_with(timers={"job.timer": timer("failed", "failed")})
+        ev = s.compute_events(st, baseline(timers={"job.timer": {}}))
+        self.assertTrue(any(e["kind"] == "timer_failed" for e in ev))
+
+    def test_onetime_elapsed_timer_quiet_when_job_succeeded(self):
+        # correction 3: elapsed is ACTIVE/elapsed, and the job result still matters
+        st = state_with(timers={"once.timer": timer("active", "elapsed",
+                                                    jb=job("inactive", "dead", "success"))})
+        self.assertEqual(s.compute_events(st, baseline(timers={"once.timer": {}})), [])
+
+    def test_onetime_elapsed_timer_with_failed_job_detected(self):
+        st = state_with(timers={"once.timer": timer("active", "elapsed",
+                                                    jb=job("inactive", "dead", "exit-code"))})
+        ev = s.compute_events(st, baseline(timers={"once.timer": {}}))
+        self.assertTrue(any(e["kind"] == "timer_job_failed" for e in ev),
+                        "a one-time backup that ran once and failed must surface")
+
+    def test_active_timer_failed_job_detected(self):
+        # B4 core: timer healthy-looking active/waiting, job pinned failed between runs
+        st = state_with(timers={"backup.timer": timer("active", "waiting",
+                                                      jb=job("failed", "failed", "exit-code"))})
+        ev = s.compute_events(st, baseline(timers={"backup.timer": {}}))
+        kinds = [e for e in ev if e["kind"] == "timer_job_failed"]
+        self.assertTrue(kinds, "timer firing on schedule must not hide a job failing every run")
+        self.assertEqual(kinds[0].get("result"), "exit-code")
+
+    def test_terminal_inactive_with_failure_result_detected(self):
+        st = state_with(timers={"backup.timer": timer("active", "waiting",
+                                                      jb=job("inactive", "dead", "exit-code"))})
+        ev = s.compute_events(st, baseline(timers={"backup.timer": {}}))
+        self.assertTrue(any(e["kind"] == "timer_job_failed" for e in ev))
+
+    def test_successful_job_quiet(self):
+        st = state_with(timers={"backup.timer": timer("active", "waiting",
+                                                      jb=job("inactive", "dead", "success"))})
+        self.assertEqual(s.compute_events(st, baseline(timers={"backup.timer": {}})), [])
+
+    def test_never_run_job_quiet(self):
+        st = state_with(timers={"backup.timer": timer("active", "waiting",
+                                                      jb=job("inactive", "dead", ""))})
+        self.assertEqual(s.compute_events(st, baseline(timers={"backup.timer": {}})), [])
+
+    def test_missing_job_unit_detected(self):
+        # correction 4: active timer pins real jobs, so not-found means no unit file
+        st = state_with(timers={"backup.timer": timer("active", "waiting",
+                                                      jb=job("inactive", "dead", "", load="not-found"))})
+        ev = s.compute_events(st, baseline(timers={"backup.timer": {}}))
+        self.assertTrue(any(e["kind"] == "timer_job_missing" for e in ev))
+
+    def test_absent_job_data_quiet(self):
+        # degraded read (pass-2 failure) must fail soft, never blind
+        st = state_with(timers={"backup.timer": timer("active", "waiting", jb=None)})
+        ev = s.compute_events(st, baseline(timers={"backup.timer": {}}))
+        self.assertFalse(any(e["kind"].startswith("timer_job") for e in ev))
+
+    def test_failure_persists_while_next_run_in_progress(self):
+        # correction 2: Result resets to success at run start — memory holds the truth
+        st = state_with(timers={"backup.timer": timer("active", "waiting",
+                                                      jb=job("activating", "start", "success", run_start=NOW - 5))})
+        outcomes = {"backup.timer": {"result": "exit-code", "ts": NOW - 60, "job": "backup.service"}}
+        ev = s.compute_events(st, baseline(timers={"backup.timer": {}}), {}, outcomes)
+        self.assertTrue(any(e["kind"] == "timer_job_failed" for e in ev),
+                        "a run in progress must not erase the previous failure")
+
+    def test_no_false_failure_during_first_run(self):
+        st = state_with(timers={"backup.timer": timer("active", "waiting",
+                                                      jb=job("activating", "start", "success", run_start=NOW - 5))})
+        ev = s.compute_events(st, baseline(timers={"backup.timer": {}}), {}, {})
+        self.assertEqual(ev, [])
+
+    def test_overrun_default_applies_to_activating_job(self):
+        # default max_run 24h: a oneshot still starting after 25h is hung
+        st = state_with(timers={"backup.timer": timer("active", "waiting",
+                                                      jb=job("activating", "start", "success", run_start=NOW - 25 * 3600))})
+        ev = s.compute_events(st, baseline(timers={"backup.timer": {}}), {}, {})
+        self.assertTrue(any(e["kind"] == "timer_job_overrun" for e in ev))
+
+    def test_daemon_running_past_default_quiet(self):
+        # a timer-started long-lived daemon legitimately sits active/running —
+        # the default must not fire on it
+        st = state_with(timers={"spawn.timer": timer("active", "waiting",
+                                                     jb=job("active", "running", "success", run_start=NOW - 72 * 3600))})
+        ev = s.compute_events(st, baseline(timers={"spawn.timer": {}}), {}, {})
+        self.assertFalse(any(e["kind"] == "timer_job_overrun" for e in ev))
+
+    def test_explicit_max_run_applies_to_running_daemon(self):
+        st = state_with(timers={"spawn.timer": timer("active", "waiting",
+                                                     jb=job("active", "running", "success", run_start=NOW - 3 * 3600))})
+        ev = s.compute_events(st, baseline(timers={"spawn.timer": {"max_run": 3600}}), {}, {})
+        self.assertTrue(any(e["kind"] == "timer_job_overrun" for e in ev))
+
+    def test_normal_run_within_max_run_quiet(self):
+        st = state_with(timers={"backup.timer": timer("active", "waiting",
+                                                      jb=job("activating", "start", "success", run_start=NOW - 1800))})
+        ev = s.compute_events(st, baseline(timers={"backup.timer": {}}), {}, {})
+        self.assertEqual(ev, [])
+
+
+class TestJobOutcomeMemory(unittest.TestCase):
+    """Terminal-outcome memory: append-on-terminal, never on transient."""
+
+    def _mem_update(self, outcomes, timer_live, baseline_timers):
+        ms = {"job_outcomes": outcomes}
+        live = {"ts": NOW, "units": {}, "timers": timer_live}
+        s._update_job_outcomes(ms, live, baseline(timers=baseline_timers))
+        return ms["job_outcomes"]
+
+    def test_terminal_failure_recorded(self):
+        tl = {"backup.timer": timer("active", "waiting", jb=job("failed", "failed", "exit-code"))}
+        oc = self._mem_update({}, tl, {"backup.timer": {}})
+        self.assertEqual(oc["backup.timer"]["result"], "exit-code")
+
+    def test_transient_never_recorded(self):
+        # a run in progress must never overwrite the last terminal truth
+        tl = {"backup.timer": timer("active", "waiting", jb=job("activating", "start", "success"))}
+        oc = self._mem_update({"backup.timer": {"result": "exit-code", "ts": NOW - 60, "job": "backup.service"}},
+                              tl, {"backup.timer": {}})
+        self.assertEqual(oc["backup.timer"]["result"], "exit-code")
+
+    def test_empty_result_never_recorded(self):
+        tl = {"backup.timer": timer("active", "waiting", jb=job("inactive", "dead", ""))}
+        oc = self._mem_update({}, tl, {"backup.timer": {}})
+        self.assertNotIn("backup.timer", oc)
+
+    def test_reset_failed_clears_deliberately(self):
+        # OPERATOR-ACK SEMANTICS, a deliberate choice: `systemctl reset-failed`
+        # leaves inactive/dead + Result=success with no new run — indistinguishable
+        # from a genuine success, and that is ACCEPTED because the operator
+        # acknowledged the failure by resetting it. Clearing is correct there.
+        tl = {"backup.timer": timer("active", "waiting", jb=job("inactive", "dead", "success"))}
+        oc = self._mem_update({"backup.timer": {"result": "exit-code", "ts": NOW - 60, "job": "backup.service"}},
+                              tl, {"backup.timer": {}})
+        self.assertEqual(oc["backup.timer"]["result"], "success")
+
+    def test_outcome_pruned_when_timer_leaves_baseline(self):
+        oc = self._mem_update({"gone.timer": {"result": "exit-code", "ts": NOW - 60, "job": "gone.service"}},
+                              {}, {"backup.timer": {}})
+        self.assertNotIn("gone.timer", oc)
+
+
+class TestTimerRender(unittest.TestCase):
+    def test_render_new_kinds(self):
+        line = s.render_line([
+            {"kind": "timer_failed", "unit": "a.timer"},
+            {"kind": "timer_inactive", "unit": "b.timer", "unitfile": "enabled"},
+            {"kind": "timer_job_missing", "unit": "c.timer", "job": "c.service"},
+            {"kind": "timer_job_failed", "unit": "d.timer", "job": "d.service", "result": "exit-code"},
+            {"kind": "timer_job_overrun", "unit": "e.timer", "job": "e.service", "elapsed_h": 27},
+        ])
+        self.assertIn("a.timer", line)
+        self.assertIn("b.timer", line)
+        self.assertIn("c.service", line)
+        self.assertIn("d.service", line)
+        self.assertIn("exit-code", line)
+        self.assertIn("e.service", line)

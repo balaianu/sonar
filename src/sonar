@@ -18,8 +18,8 @@ def cmd_status(_args) -> int:
     if state is None:
         print("sonar: no state readable (systemctl unreachable and no cache)")
         return 1
-    series = sonar_lib.load_machine_state().get("restart_series", {})
-    events = sonar_lib.compute_events(state, baseline, series)
+    machine_state = sonar_lib.load_machine_state()
+    events = sonar_lib.compute_events(state, baseline, machine_state.get("restart_series", {}), machine_state.get("job_outcomes", {}))
     age = int(time.time() - state.get("ts", 0))
     print(f"cache age: {age}s (ttl {sonar_lib.CACHE_TTL}s) · units {len(state.get('units', {}))} · timers {len(state.get('timers', {}))}")
     print(f"baseline: {len(baseline['units'])} units, {len(baseline['timers'])} timers expected")
