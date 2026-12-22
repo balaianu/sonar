@@ -214,9 +214,6 @@ class TestDataIntegrity(unittest.TestCase):
         self.assertIsNone(s._parse_show_timestamp("n/a"))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class TestRestlessness(unittest.TestCase):
     """Crash-loop detection via NRestarts churn — the failure class that
@@ -342,9 +339,9 @@ class TestRestlessness(unittest.TestCase):
         self.assertNotIn("gone.service", ms.get("restart_series", {}))
 
     def test_rendering_shape(self):
-        line = s.render_line([{"kind": "unit_restless", "unit": "daimon.service", "count": 212,
+        line = s.render_line([{"kind": "unit_restless", "unit": "example-daemon.service", "count": 212,
                                "window_min": 60, "auto_restart": True}])
-        self.assertIn("daimon.service RESTLESS (212 restarts in 60m, currently auto-restart)", line)
+        self.assertIn("example-daemon.service RESTLESS (212 restarts in 60m, currently auto-restart)", line)
         line2 = s.render_line([{"kind": "unit_restless", "unit": "x.service", "count": 5,
                                 "window_min": 60, "auto_restart": False}])
         self.assertIn("x.service RESTLESS (5 restarts in 60m)", line2)
@@ -1343,3 +1340,6 @@ class TestCacheKeying(unittest.TestCase):
         finally:
             s.read_systemd_live = orig
         self.assertEqual(len(calls), 1, "reads resume once the negative TTL expires")
+
+if __name__ == "__main__":
+    unittest.main()
