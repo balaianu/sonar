@@ -749,8 +749,9 @@ class TestTimerLadder(unittest.TestCase):
         self.assertEqual(s.compute_events(st, baseline(timers={"backup.timer": {}})), [])
 
     def test_never_run_job_quiet(self):
+        # real never-run shape on systemd 259: Result=success, no InactiveExitTimestamp
         st = state_with(timers={"backup.timer": timer("active", "waiting",
-                                                      jb=job("inactive", "dead", ""))})
+                                                      jb=job("inactive", "dead", "success", run_start=None))})
         self.assertEqual(s.compute_events(st, baseline(timers={"backup.timer": {}})), [])
 
     def test_missing_job_unit_detected(self):
@@ -837,10 +838,10 @@ class TestJobOutcomeMemory(unittest.TestCase):
 
     def test_reset_failed_clears_deliberately(self):
         # OPERATOR-ACK SEMANTICS, a deliberate choice: `systemctl reset-failed`
-        # leaves inactive/dead + Result=success with no new run — indistinguishable
-        # from a genuine success, and that is ACCEPTED because the operator
-        # acknowledged the failure by resetting it. Clearing is correct there.
-        tl = {"backup.timer": timer("active", "waiting", jb=job("inactive", "dead", "success"))}
+        # leaves inactive/dead + Result=success — but KEEPS InactiveExitTimestamp
+        # (verified live on systemd 259), so it carries run evidence and clears.
+        tl = {"backup.timer": timer("active", "waiting",
+                                    jb=job("inactive", "dead", "success", run_start=NOW - 100))}
         oc = self._mem_update({"backup.timer": {"result": "exit-code", "ts": NOW - 60, "job": "backup.service"}},
                               tl, {"backup.timer": {}})
         self.assertEqual(oc["backup.timer"]["result"], "success")
@@ -866,3 +867,133 @@ class TestTimerRender(unittest.TestCase):
         self.assertIn("d.service", line)
         self.assertIn("exit-code", line)
         self.assertIn("e.service", line)
+
+
+class TestFalseRecoveryGuards(unittest.TestCase):
+    """R1-R3 review regressions, tested through filter_for_session — the
+    event-level tests cannot see a false 'recovered'."""
+
+    def setUp(self):
+        for f in (s.STATE_DIR / "told").glob("*.json") if (s.STATE_DIR / "told").exists() else []:
+            f.unlink()
+        if s.MACHINE_STATE.exists():
+            s.MACHINE_STATE.unlink()
+
+    def _announce(self, ev, sess="sessA"):
+        s.filter_for_session(ev, "prime")
+        ms = s.load_machine_state()
+        for k in ms.get("confirmed", {}):
+            ms["confirmed"][k]["first"] = NOW - 400
+        s.save_machine_state(ms)
+        return s.filter_for_session(ev, sess)
+
+    def test_r1_pass2_degradation_no_false_recovered(self):
+        # end-to-end through the production read path: a pass-2 failure must
+        # never read as cleared — the cached job record carries forward
+        base = baseline(timers={"b.timer": {}})
+        failed_state = {"ts": NOW - 400, "units": {},
+                        "timers": {"b.timer": timer("active", "waiting", jb=job("failed", "failed", "exit-code"))}}
+        ev1 = s.compute_events(failed_state, base)
+        self.assertTrue(any(e["kind"] == "timer_job_failed" for e in self._announce(ev1)))
+        # seed the failed state as an expired cache, then degrade the read
+        s.save_machine_state({"cache": failed_state})
+        degraded_timer = timer("active", "waiting", jb=None)
+        del degraded_timer["job"]  # real pass-2 failure: key absent entirely
+        degraded = {"ts": NOW, "units": {}, "timers": {"b.timer": degraded_timer}}
+        orig_read = s.read_systemd_live
+        s.read_systemd_live = lambda b: degraded
+        try:
+            state2 = s.current_state(base)
+        finally:
+            s.read_systemd_live = orig_read
+        ev2 = s.compute_events(state2, base)
+        self.assertTrue(any(e["kind"] == "timer_job_failed" for e in ev2),
+                        "carry-forward must keep the last known failure visible")
+        s.filter_for_session(ev2, "prime")
+        out = s.filter_for_session(ev2, "sessA")
+        self.assertFalse(any(e["kind"] == "recovered" for e in out),
+                         "a pass-2 failure must never announce recovery")
+
+    def test_r1_carry_forward_in_current_state(self):
+        # the carry-forward itself: fresh read lacking job data inherits the
+        # last known job record from the cache it replaces
+        cached = {"ts": NOW - 400, "units": {},
+                  "timers": {"b.timer": timer("active", "waiting", jb=job("failed", "failed", "exit-code"))}}
+        s.save_machine_state({"cache": cached})
+        orig_read = s.read_systemd_live
+        degraded = {"ts": NOW, "units": {},
+                    "timers": {"b.timer": timer("active", "waiting", jb=None)}}
+        s.read_systemd_live = lambda baseline: {**degraded, "timers": {"b.timer": dict(degraded["timers"]["b.timer"])}}
+        try:
+            state = s.current_state(baseline(timers={"b.timer": {}}))
+        finally:
+            s.read_systemd_live = orig_read
+        self.assertIn("job", state["timers"]["b.timer"])
+        self.assertEqual(state["timers"]["b.timer"]["job"]["result"], "exit-code")
+
+    def test_r2_reboot_never_run_no_false_recovered(self):
+        # after a reboot the never-run shape (success, no run evidence) must
+        # consult the memory — the failure survives until a real run clears it
+        base = baseline(timers={"b.timer": {}})
+        outcomes = {"b.timer": {"result": "exit-code", "ts": NOW - 3600, "job": "b.service"}}
+        failed_st = state_with(timers={"b.timer": timer("active", "waiting", jb=job("failed", "failed", "exit-code"))})
+        ev1 = s.compute_events(failed_st, base, {}, outcomes)
+        self.assertTrue(any(e["kind"] == "timer_job_failed" for e in self._announce(ev1)))
+        bootfresh = state_with(timers={"b.timer": timer("active", "waiting",
+                                                        jb=job("inactive", "dead", "success", run_start=None))})
+        ev2 = s.compute_events(bootfresh, base, {}, outcomes)
+        self.assertTrue(any(e["kind"] == "timer_job_failed" for e in ev2),
+                        "boot-fresh success without run evidence must not silence the memory")
+        s.filter_for_session(ev2, "prime")
+        out = s.filter_for_session(ev2, "sessA")
+        self.assertFalse(any(e["kind"] == "recovered" for e in out),
+                         "a reboot must never announce recovery on its own")
+
+    def test_r2_bootfresh_success_not_recorded(self):
+        ms = {"job_outcomes": {"b.timer": {"result": "exit-code", "ts": NOW - 3600, "job": "b.service"}}}
+        live = {"ts": NOW, "units": {},
+                "timers": {"b.timer": timer("active", "waiting",
+                                            jb=job("inactive", "dead", "success", run_start=None))}}
+        s._update_job_outcomes(ms, live, baseline(timers={"b.timer": {}}))
+        self.assertEqual(ms["job_outcomes"]["b.timer"]["result"], "exit-code",
+                         "success without run evidence must never overwrite the memory")
+
+    def test_r2_real_run_success_clears(self):
+        base = baseline(timers={"b.timer": {}})
+        outcomes = {"b.timer": {"result": "exit-code", "ts": NOW - 3600, "job": "b.service"}}
+        ran = state_with(timers={"b.timer": timer("active", "waiting",
+                                                  jb=job("inactive", "dead", "success", run_start=NOW - 100))})
+        ev = s.compute_events(ran, base, {}, outcomes)
+        self.assertFalse(any(e["kind"] == "timer_job_failed" for e in ev),
+                         "a real successful run is the legitimate clear")
+
+    def test_r3_remain_after_exit_success_is_terminal(self):
+        base = baseline(timers={"b.timer": {}})
+        outcomes = {"b.timer": {"result": "exit-code", "ts": NOW - 3600, "job": "b.service"}}
+        exited = state_with(timers={"b.timer": timer("active", "waiting",
+                                                     jb=job("active", "exited", "success", run_start=NOW - 100))})
+        ev = s.compute_events(exited, base, {}, outcomes)
+        self.assertFalse(any(e["kind"] == "timer_job_failed" for e in ev),
+                         "active/exited is a terminal success, not a run in progress")
+        # and the memory itself updates on the terminal observation
+        ms = {"job_outcomes": dict(outcomes)}
+        live = {"ts": NOW, "units": {}, "timers": {"b.timer": timer("active", "waiting",
+                                                                    jb=job("active", "exited", "success", run_start=NOW - 100))}}
+        s._update_job_outcomes(ms, live, base)
+        self.assertEqual(ms["job_outcomes"]["b.timer"]["result"], "success")
+
+    def test_r3_healthy_daemon_failure_ages_out_after_grace(self):
+        base = baseline(timers={"b.timer": {"grace": 3600}})
+        outcomes = {"b.timer": {"result": "exit-code", "ts": NOW - 3 * 86400, "job": "b.service"}}
+        # 2h into a run with grace 1h: failure still reported (within grace it
+        # may yet be the same failing job)
+        young = state_with(timers={"b.timer": timer("active", "waiting",
+                                                    jb=job("active", "running", "success", run_start=NOW - 1800))})
+        ev_young = s.compute_events(young, base, {}, outcomes)
+        self.assertTrue(any(e["kind"] == "timer_job_failed" for e in ev_young))
+        # 3 days running: a healthy long-runner, not last night's failure
+        old = state_with(timers={"b.timer": timer("active", "waiting",
+                                                  jb=job("active", "running", "success", run_start=NOW - 3 * 86400))})
+        ev_old = s.compute_events(old, base, {}, outcomes)
+        self.assertFalse(any(e["kind"] == "timer_job_failed" for e in ev_old),
+                         "a daemon running far past grace must not wear a stale failure forever")

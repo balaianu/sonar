@@ -319,11 +319,20 @@ def _update_job_outcomes(machine_state: dict, live: dict, baseline: dict) -> Non
             job = t.get("job") if isinstance(t, dict) else None
             if not isinstance(job, dict):
                 continue
-            if job.get("active") in ("activating", "active"):
+            # active/exited is terminal (RemainAfterExit=yes); every other
+            # activating/active shape is a run in progress
+            if job.get("active") in ("activating", "active") and job.get("sub") != "exited":
                 continue  # transient — never overwrite terminal truth
             result = job.get("result") or ""
             if not result:
                 continue  # never ran — nothing to remember
+            if result == "success" and not job.get("run_start"):
+                # a fresh boot reports Result=success for a job that never ran
+                # this boot, with no InactiveExitTimestamp. success without run
+                # evidence is not a success — recording it would erase last
+                # night's failure. reset-failed keeps the timestamp (verified
+                # live on systemd 259), so the operator-ack still clears.
+                continue
             outcomes[timer] = {"result": result, "ts": now, "job": t.get("job_name", "")}
         for timer in list(outcomes):
             if timer not in baseline.get("timers", {}):
@@ -342,6 +351,17 @@ def current_state(baseline: dict) -> dict | None:
     live = read_systemd_live(baseline)
     if live is None:
         return cache  # stale beats nothing — never cache a failure as reality
+    # pass-2 degradation must not read as recovery: when the job read fails,
+    # job data is simply absent, and an absent event reads as cleared to the
+    # session filter. carry the last known job record forward — stale truth
+    # beats blindness here exactly as it does for the whole cache.
+    if isinstance(cache, dict):
+        for timer in baseline.get("timers", {}):
+            lt = live.get("timers", {}).get(timer)
+            ct = cache.get("timers", {}).get(timer)
+            if (isinstance(lt, dict) and lt.get("job") is None
+                    and isinstance(ct, dict) and isinstance(ct.get("job"), dict)):
+                lt["job"] = ct["job"]
     _update_restart_series(state, live, baseline)
     _update_job_outcomes(state, live, baseline)
     state["cache"] = live
@@ -485,7 +505,7 @@ def compute_events(state: dict, baseline: dict, series: dict | None = None, outc
                 # a live timer pins its job loaded even after success, so
                 # not-found means the unit file itself is missing
                 events.append({"kind": "timer_job_missing", "unit": timer, "job": jobname})
-            elif job.get("active") in ("activating", "active"):
+            elif job.get("active") in ("activating", "active") and job.get("sub") != "exited":
                 # run in progress — Result has reset to success, so the
                 # terminal-outcome memory is the only truth available
                 run_start = job.get("run_start")
@@ -496,7 +516,10 @@ def compute_events(state: dict, baseline: dict, series: dict | None = None, outc
                     applies = True
                 else:
                     # the default applies to activating jobs only — a timer may
-                    # start a long-lived daemon that legitimately runs for days
+                    # start a long-lived daemon that legitimately runs for
+                    # days. note the dual: a HUNG Type=simple job also reads
+                    # active/running, so the default cannot see it — set an
+                    # explicit max_run for jobs that must finish.
                     threshold = max_run_default
                     applies = job.get("active") == "activating"
                 if applies and run_start and now - run_start > threshold:
@@ -504,13 +527,39 @@ def compute_events(state: dict, baseline: dict, series: dict | None = None, outc
                                    "elapsed_h": round((now - run_start) / 3600, 1)})
                 oc = outcomes.get(timer) if isinstance(outcomes, dict) else None
                 if isinstance(oc, dict) and oc.get("result") not in (None, "", "success"):
-                    events.append({"kind": "timer_job_failed", "unit": timer,
-                                   "job": oc.get("job") or jobname, "result": oc.get("result")})
+                    # a job already active/running past the timer grace is a
+                    # healthy long-runner, not last night's failure — Type=simple
+                    # is the default and many backup jobs use it, so the memory
+                    # must eventually stop speaking for them
+                    grace = _num(cfg.get("grace", timer_grace_default), timer_grace_default) if isinstance(cfg, dict) else timer_grace_default
+                    stale = (job.get("active") == "active" and run_start
+                             and now - run_start > grace)
+                    if not stale:
+                        events.append({"kind": "timer_job_failed", "unit": timer,
+                                       "job": oc.get("job") or jobname, "result": oc.get("result")})
             else:
-                # terminal — live Result is authoritative and fresh
+                # terminal — live Result is authoritative when a run is in
+                # evidence. success without any run evidence (the fresh-boot
+                # shape: no InactiveExitTimestamp) is not a success — the
+                # memory answers instead, or last night's failure would clear
+                # at every morning reboot with no run at all.
                 result = job.get("result") or ""
                 if result not in ("", "success"):
                     events.append({"kind": "timer_job_failed", "unit": timer, "job": jobname, "result": result})
+                elif not job.get("run_start"):
+                    oc = outcomes.get(timer) if isinstance(outcomes, dict) else None
+                    if isinstance(oc, dict) and oc.get("result") not in (None, "", "success"):
+                        events.append({"kind": "timer_job_failed", "unit": timer,
+                                       "job": oc.get("job") or jobname, "result": oc.get("result")})
+        else:
+            # no job data at all — a degraded pass-2 on any path that bypasses
+            # the cache carry-forward. the memory is better than silence here:
+            # an absent event reads as cleared to the session filter, and a
+            # read failure must never announce recovery.
+            oc = outcomes.get(timer) if isinstance(outcomes, dict) else None
+            if isinstance(oc, dict) and oc.get("result") not in (None, "", "success"):
+                events.append({"kind": "timer_job_failed", "unit": timer,
+                               "job": oc.get("job") or t.get("job_name", ""), "result": oc.get("result")})
         # realtime deadline backstop, evaluated last: covers exactly the case
         # of systemd reporting active/waiting while never firing. realtime-only —
         # monotonic elapse is a duration string, unparseable as a timestamp.
