@@ -1257,6 +1257,37 @@ class TestConfigValidation(unittest.TestCase):
         self.assertIn("recovered", line3, "fixing the config deserves its all-clear")
 
 
+class TestDoctorHookCheck(unittest.TestCase):
+    def setUp(self):
+        import importlib.util, importlib.machinery
+        loader = importlib.machinery.SourceFileLoader("sonar_cli", os.path.join(os.path.dirname(__file__), "..", "src", "sonar"))
+        spec = importlib.util.spec_from_loader("sonar_cli", loader)
+        self.cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.cli)
+
+    def test_hook_registered_true_false_none(self):
+        # A devin config mentioning the adapter reads True; one without reads
+        # False; an unreadable config reads None. Written for the swallowed-
+        # NameError regression: an exception inside the parse must mean None,
+        # but a working parse must never be mistaken for one.
+        tmp = tempfile.mkdtemp(prefix="sonar-test-doctor-")
+        cfg = os.path.join(tmp, "config.json")
+        real = os.path.expanduser("~/.config/devin/config.json")
+        try:
+            # point the function at the temp config by shadowing expanduser
+            orig = self.cli.os.path.expanduser
+            self.cli.os.path.expanduser = lambda p: cfg if "devin/config.json" in p else orig(p)
+            json.dump({"hooks": {"UserPromptSubmit": [{"hooks": [{"command": "bash /home/x/.local/share/sonar/adapters/devin/sonar-state.sh"}]}]}}, open(cfg, "w"))
+            self.assertIs(self.cli.hook_registered("/x"), True)
+            json.dump({"hooks": {"UserPromptSubmit": [{"hooks": [{"command": "bash /other/hook.sh"}]}]}}, open(cfg, "w"))
+            self.assertIs(self.cli.hook_registered("/x"), False)
+            open(cfg, "w").write("not json{{{")
+            self.assertIs(self.cli.hook_registered("/x"), None)
+        finally:
+            self.cli.os.path.expanduser = orig
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 class TestCacheKeying(unittest.TestCase):
     """S1/S4: total time budget, negative caching, baseline fingerprinting."""
 
