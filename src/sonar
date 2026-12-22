@@ -5,10 +5,10 @@ import os
 import sys
 import time
 
-for _p in (os.path.dirname(os.path.abspath(__file__)),
-           os.path.expanduser("~/.local/share/sonar")):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+_share = os.environ.get("SONAR_HOME") or os.path.expanduser("~/.local/share/sonar")
+if _share not in sys.path:
+    sys.path.append(_share)  # fallback only — the lib beside the script always wins
 import sonar_lib
 
 
@@ -42,14 +42,29 @@ def cmd_status(_args) -> int:
     machine = sonar_lib.load_machine_state()
     confirmed = machine.get("confirmed", {})
     if confirmed:
-        print(f"confirmed conditions: {len(confirmed)}")
+        active_n = sum(1 for v in confirmed.values() if "cleared" not in v)
+        print(f"confirmed conditions: {active_n} active, {len(confirmed) - active_n} cleared")
         for k, v in confirmed.items():
-            print(f"  {k} (first seen {sonar_lib._fmt_age(v['first'])} ago)")
+            if "cleared" in v:
+                print(f"  {k} — cleared {sonar_lib._fmt_age(v['cleared'])} ago, recovery pending")
+            elif time.time() - v["first"] < min(sonar_lib.CACHE_TTL, 300):
+                print(f"  {k} — held (first seen {sonar_lib._fmt_age(v['first'])} ago, confirming)")
+            else:
+                print(f"  {k} — active (first seen {sonar_lib._fmt_age(v['first'])} ago)")
     return 0
 
 
 def cmd_snapshot(args) -> int:
     base = sonar_lib.snapshot_baseline()
+    # systemd runtime transients (run-*) are noise by construction — they are
+    # per-boot ephemera, never service-layer intent. filtered loudly, never
+    # silently: the operator must know what the snapshot chose to drop.
+    noise = sorted(u for u in base["units"] if u.startswith("run-"))
+    for u in noise:
+        del base["units"][u]
+    if noise:
+        print(f"filtered {len(noise)} transient run-* units as noise: {', '.join(noise[:5])}{'…' if len(noise) > 5 else ''}",
+              file=sys.stderr)
     toml_text = sonar_lib.baseline_to_toml(base)
     if args.write:
         sonar_lib.CONFIG_DIR.mkdir(parents=True, exist_ok=True)

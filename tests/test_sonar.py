@@ -420,6 +420,7 @@ class TestAuditSweepRestlessness(unittest.TestCase):
             ms = {"restart_series": {"foo.service": [[NOW - 300, 150], [NOW, 200]]},
                   "cache": self._looping()}
             ms["cache"]["ts"] = time.time()  # fresh cache — no live read needed
+            ms["cache"]["fp"] = s._baseline_fp(s.load_baseline())  # keyed to the baseline it was read for
             s.save_machine_state(ms)
             conf = s.load_machine_state()
             conf.setdefault("confirmed", {})["unit_restless:foo.service"] = {"first": NOW - 400}
@@ -1257,3 +1258,88 @@ class TestConfigValidation(unittest.TestCase):
         self._write('[settings]\nignore = []\n\n[units]\n"x.service" = {}\n')
         line3 = s.sense("lsess")
         self.assertIn("recovered", line3, "fixing the config deserves its all-clear")
+
+
+class TestCacheKeying(unittest.TestCase):
+    """S1/S4: total time budget, negative caching, baseline fingerprinting."""
+
+    def setUp(self):
+        if s.MACHINE_STATE.exists():
+            s.MACHINE_STATE.unlink()
+
+    def test_baseline_edit_forces_refresh_within_ttl(self):
+        base1 = baseline(units={"a.service": {}})
+        base2 = baseline(units={"a.service": {}, "b.service": {}})
+        cached = {"ts": time.time(), "fp": s._baseline_fp(base1), "units": {}, "timers": {}}
+        s.save_machine_state({"cache": cached})
+        fresh = {"ts": time.time(), "units": {"a.service": {"load": "loaded"}}, "timers": {}}
+        orig = s.read_systemd_live
+        calls = []
+        def fake_read(b):
+            calls.append(1)
+            return dict(fresh)
+        s.read_systemd_live = fake_read
+        try:
+            s.current_state(base2)
+        finally:
+            s.read_systemd_live = orig
+        self.assertEqual(len(calls), 1, "a changed baseline must refresh even inside the TTL")
+
+    def test_same_baseline_serves_cache_within_ttl(self):
+        base = baseline(units={"a.service": {}})
+        cached = {"ts": time.time(), "fp": s._baseline_fp(base), "units": {}, "timers": {}}
+        s.save_machine_state({"cache": cached})
+        orig = s.read_systemd_live
+        s.read_systemd_live = lambda b: (_ for _ in ()).throw(AssertionError("must not read"))
+        try:
+            state = s.current_state(base)
+        finally:
+            s.read_systemd_live = orig
+        self.assertEqual(state["units"], {})
+
+    def test_failed_refresh_after_edit_returns_none_not_stale(self):
+        # Claude's change 6: diffing the old cache against the new baseline
+        # reports false MISSING for every new entry — silence is the truth
+        base1 = baseline(units={"a.service": {}})
+        base2 = baseline(units={"a.service": {}, "b.service": {}})
+        cached = {"ts": time.time(), "fp": s._baseline_fp(base1), "units": {"a.service": {"load": "loaded"}}, "timers": {}}
+        s.save_machine_state({"cache": cached})
+        orig = s.read_systemd_live
+        s.read_systemd_live = lambda b: None
+        try:
+            state = s.current_state(base2)
+        finally:
+            s.read_systemd_live = orig
+        self.assertIsNone(state)
+
+    def test_negative_cache_throttles_failed_reads(self):
+        base = baseline(units={"a.service": {}})
+        s.save_machine_state({})
+        orig = s.read_systemd_live
+        calls = []
+        def fake_fail(b):
+            calls.append(1)
+            return None
+        s.read_systemd_live = fake_fail
+        try:
+            s.current_state(base)
+            s.current_state(base)
+            s.current_state(base)
+        finally:
+            s.read_systemd_live = orig
+        self.assertEqual(len(calls), 1, "a broken systemctl must cost the channel once per TTL, not once per prompt")
+
+    def test_recovery_after_negative_cache(self):
+        base = baseline(units={"a.service": {}})
+        s.save_machine_state({"read_failure_ts": time.time() - s.READ_FAILURE_TTL - 1})
+        orig = s.read_systemd_live
+        calls = []
+        def fake_read(b):
+            calls.append(1)
+            return {"ts": time.time(), "units": {}, "timers": {}}
+        s.read_systemd_live = fake_read
+        try:
+            s.current_state(base)
+        finally:
+            s.read_systemd_live = orig
+        self.assertEqual(len(calls), 1, "reads resume once the negative TTL expires")

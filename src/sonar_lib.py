@@ -13,8 +13,17 @@ import time
 import tomllib
 from pathlib import Path
 
-STATE_DIR = Path(os.environ.get("SONAR_STATE_DIR", Path.home() / ".local/state/sonar"))
-CONFIG_DIR = Path(os.environ.get("SONAR_CONFIG_DIR", Path.home() / ".config/sonar"))
+def _xdg(direct: str, xdg_var: str, fallback: str) -> Path:
+    if os.environ.get(direct):
+        return Path(os.environ[direct])
+    xdg = os.environ.get(xdg_var)
+    if xdg:  # empty counts as unset per the spec
+        return Path(xdg) / "sonar"
+    return Path.home() / fallback / "sonar"
+
+
+STATE_DIR = _xdg("SONAR_STATE_DIR", "XDG_STATE_HOME", ".local/state")
+CONFIG_DIR = _xdg("SONAR_CONFIG_DIR", "XDG_CONFIG_HOME", ".config")
 BASELINE_FILE = CONFIG_DIR / "baseline.toml"
 MACHINE_STATE = STATE_DIR / "machine-state.json"
 
@@ -27,7 +36,20 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+
+
 CACHE_TTL = _env_int("SONAR_CACHE_TTL", 300)
+# one total time budget across BOTH systemctl passes — the Devin hook fires
+# with a 5s timeout, and a sense that eats it dies taking the injection with it
+SYSTEMCTL_BUDGET = _env_float("SONAR_SYSTEMCTL_BUDGET", 3.5)
+# a failed read is negatively cached this long — a hanging systemctl must cost
+# the prompt channel once, not once per prompt
+READ_FAILURE_TTL = _env_int("SONAR_READ_FAILURE_TTL", 30)
 BOOT_GRACE = _env_int("SONAR_BOOT_GRACE", 600)
 TOLD_TTL_DAYS = _env_int("SONAR_TOLD_TTL_DAYS", 14)
 DEFAULT_TIMER_GRACE = _env_int("SONAR_TIMER_GRACE", 3600)
@@ -94,12 +116,13 @@ def read_systemd_live(baseline: dict) -> dict | None:
     names = [n for n in units_wanted + timers_wanted if n and n.strip()]
     if not names:
         return {"ts": time.time(), "units": {}, "timers": {}}
+    deadline = time.time() + SYSTEMCTL_BUDGET
     try:
         out = subprocess.run(
             ["systemctl", "--user", "--no-pager", "show",
              "-p", "Id,LoadState,ActiveState,SubState,NextElapseUSecRealtime,LastTriggerUSec,NRestarts,UnitFileState,Unit",
              "--", *names],
-            capture_output=True, text=True, timeout=15,
+            capture_output=True, text=True, timeout=max(0.5, deadline - time.time()),
         )
     except Exception:
         return None
@@ -155,7 +178,7 @@ def read_systemd_live(baseline: dict) -> dict | None:
                 ["systemctl", "--user", "--no-pager", "show",
                  "-p", "Id,LoadState,ActiveState,SubState,Result,InactiveExitTimestamp",
                  "--", *jobnames],
-                capture_output=True, text=True, timeout=15,
+                capture_output=True, text=True, timeout=max(0.5, deadline - time.time()),
             )
         except Exception:
             jout = None
@@ -353,16 +376,37 @@ def _update_job_outcomes(machine_state: dict, live: dict, baseline: dict) -> Non
         pass
 
 
+def _baseline_fp(baseline: dict) -> str:
+    return hashlib.sha1(json.dumps(baseline, sort_keys=True, default=str).encode()).hexdigest()[:16]
+
+
 def current_state(baseline: dict) -> dict | None:
-    """TTL-cached systemd state. Refreshes cache when stale; runs GC amortized."""
+    """TTL-cached systemd state, keyed to the baseline it was read for.
+    Refreshes when stale OR when the baseline changed — a stale cache diffed
+    against a fresh baseline reports false MISSING for every new entry.
+    Refreshes cache when stale; runs GC amortized."""
     state = load_machine_state()
     cache = state.get("cache")
     now = time.time()
-    if cache and 0 <= now - cache.get("ts", 0) < CACHE_TTL:
+    fp = _baseline_fp(baseline)
+    fp_changed = isinstance(cache, dict) and cache.get("fp") != fp
+    if cache and not fp_changed and 0 <= now - cache.get("ts", 0) < CACHE_TTL:
         return cache
+    # negative caching: a hanging or broken systemctl costs the channel once
+    # per READ_FAILURE_TTL, not once per prompt
+    last_fail = state.get("read_failure_ts", 0)
+    if last_fail and now - last_fail < READ_FAILURE_TTL:
+        return cache if not fp_changed else None
     live = read_systemd_live(baseline)
     if live is None:
-        return cache  # stale beats nothing — never cache a failure as reality
+        state["read_failure_ts"] = now
+        save_machine_state(state)
+        # diffing the old cache against a CHANGED baseline is worse than
+        # silence — every new entry would report MISSING for units that may
+        # be perfectly healthy
+        return cache if not fp_changed else None
+    state.pop("read_failure_ts", None)
+    live["fp"] = fp
     # pass-2 degradation must not read as recovery: when the job read fails,
     # job data is simply absent, and an absent event reads as cleared to the
     # session filter. carry the last known job record forward — stale truth
@@ -680,7 +724,7 @@ def _save_told(session_id: str, told: dict) -> None:
         pass
 
 
-def filter_for_session(events: list[dict], session_id: str) -> list[dict]:
+def filter_for_session(events: list[dict], session_id: str, watched: set[str] | None = None) -> list[dict]:
     """Per-session told-state with confirmation hold and per-session recovery.
 
     Lifecycle: a condition confirms after persisting min(CACHE_TTL, 300)s, is
@@ -759,13 +803,15 @@ def filter_for_session(events: list[dict], session_id: str) -> list[dict]:
             told.setdefault("announced", {})[key] = now
             told_changed = True
 
-    # recoveries: cleared entries this session was told about
+    # recoveries: cleared entries this session was told about. a unit no
+    # longer in the baseline never announces — leaving the watch list is an
+    # edit, not a healing; nothing recovered.
     for key, entry in confirmed.items():
         if "cleared" not in entry:
             continue
         kind, unit = key.split(":", 1)
         if key in told.get("announced", {}):
-            if unit not in units_with_active:
+            if unit not in units_with_active and (watched is None or unit in watched or kind == "config_error"):
                 out.append({"kind": "recovered", "unit": unit, "was": kind})
             del told["announced"][key]
             told_changed = True
@@ -864,7 +910,10 @@ def sense(session_id: str, mode: str = "transitions") -> str:
             return ""
         ms = load_machine_state()
         events = config_evs + compute_events(state, baseline, ms.get("restart_series", {}), ms.get("job_outcomes", {}))
-        filtered = filter_for_session(events, session_id)
+        watched = set(baseline.get("units", {})) | set(baseline.get("timers", {}))
+        watched |= {e.get("job") for e in events if e.get("job")}
+        watched.discard(None)
+        filtered = filter_for_session(events, session_id, watched)
         return render_line(filtered)
     except Exception:
         return ""

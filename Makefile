@@ -8,6 +8,11 @@ install: check
 	mkdir -p $(BINDIR) $(HOOKDIR)
 	cp src/sonar_lib.py src/sonar-state.py $(HOOKDIR)/
 	cp src/sonar $(BINDIR)/sonar
+	@if [ "$(PREFIX)" != "$(HOME)/.local" ]; then \
+		sed -i 's|~/\.local/share/sonar|$(HOOKDIR)|' $(BINDIR)/sonar; \
+		grep -q '$(HOOKDIR)' $(BINDIR)/sonar || { echo "PREFIX substitution failed"; exit 1; }; \
+		echo "share path substituted for PREFIX=$(PREFIX)"; \
+	fi
 	mkdir -p $(HOOKDIR)/adapters/devin
 	cp adapters/devin/sonar-state.sh $(HOOKDIR)/adapters/devin/
 	chmod +x $(BINDIR)/sonar $(HOOKDIR)/sonar-state.py $(HOOKDIR)/adapters/devin/sonar-state.sh
