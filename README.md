@@ -20,14 +20,28 @@ Sonar is for people who work inside an agent CLI (Devin, Claude Code, or similar
 
 Why the agent as consumer at all, when a five-line cron job with `notify-send` exists? Because the agent doesn't just display the line — it can investigate, check logs, restart the unit, or tell you what the failure means in the context of what you were already doing. The sense is dumb on purpose; the consumer is smart. If you don't live in an agent CLI, a cron job is the right tool and this one isn't.
 
+## Quick start
+
+```
+make install                                    # CLI + hook core + adapters under ~/.local
+sonar doctor                                    # self-check: all five checks should pass
+sonar baseline snapshot --write                 # capture what is active now
+$EDITOR ~/.config/sonar/baseline.toml           # curate: prune debris, keep only what you expect
+```
+
+Then wire the hook for your agent ([below](#wire-the-hook--the-step-that-makes-it-real)) — without it, everything above is inert. To see it work end to end, follow [Verify it works](#verify-it-works--expect-the-hold): expect a 5–10 minute hold before a fresh failure announces, that is the design.
+
 ## What it detects
 
 - **Failed units** — a baseline service enters `failed` state
 - **Down units** — a baseline service is installed but not running
 - **Missing units** — a baseline service no longer exists at all
 - **Crash-loops** — a baseline service that systemd keeps restarting: `NRestarts` gains more than the budget (default 3) inside the window (default 1h). Reported as `RESTLESS` — the unit reads active/activating the whole time, so no state diff can see it; only the counter tells the truth
-- **Timer starvation** — a baseline timer stopped firing: its last trigger plus its interval (plus grace) is in the past, and the machine was up long enough that it should have fired
+- **Timer starvation** — a baseline timer that is stopped (`STOPPED`, with its enabled/disabled state as context), failed, or missing. The baseline is the stated intent, so even a deliberately disabled timer is reported — if you meant to stop it, it does not belong in the baseline
+- **Timer job failures** — the service a timer triggers ending in failure: `exit-code`, `signal`, `timeout`. This is the backup-job case: the timer keeps firing on schedule and looks perfectly healthy while the job fails every night. A failure survives the evidence reset at the start of the next run and clears only when a run ends in success — or when the operator acknowledges it with `systemctl reset-failed`
+- **Timer job overruns** — a job still starting after its `max_run` (default 24h). The default applies to one-shot jobs only, because a timer may start a long-lived daemon that legitimately runs for days — note the dual: a *hung* `Type=simple` job also reads as a running daemon, so jobs that must finish need an explicit `max_run`
 - **Recovery** — a previously announced condition clears
+- **Its own misconfiguration** — a broken baseline (invalid TOML, wrong-typed keys, sections in the wrong shape) produces `CONFIG ERROR` lines instead of silence. A watchdog that cannot see must say so in the channel it owns; `sonar doctor` runs the full self-check
 
 One deliberate asymmetry: bad news waits, good news doesn't. A new condition must persist for at least five minutes before it is announced — boot flicker and one-shot restarts never reach you. A *sustained* crash-loop is not noise, though: it is exactly what the restlessness detector reports. Because detection rides a five-minute cache cycle, a failure can take up to ten minutes to surface. Recovery announces immediately.
 
@@ -84,6 +98,8 @@ For the Devin CLI, register `adapters/devin/sonar-state.sh` as a `UserPromptSubm
 
 with `/home/YOU` replaced by your actual home directory (JSON knows no `~`), and merged with any hooks already configured — the array appends, it does not replace. The adapter path above is where `make install` puts it. For other agents, the adapter is one thin shell wrapper: read stdin, call `sonar-state.py`, translate the stdout line into the agent's context-injection format.
 
+For Claude Code, register `adapters/claude-code/sonar-state.sh` as a `UserPromptSubmit` hook in `~/.claude/settings.json` — Claude Code adds a hook's plain stdout to context, so no envelope translation is needed. **Honest status: the adapter's command path is mechanically tested (payload in, correct line out, per-session silence) but has not yet run inside a live Claude Code session.** If you are that first user, the behavior to expect is exactly the verify-it-works sequence below.
+
 ### Verify it works — expect the hold
 
 The trap in testing Sonar: a failure you create right now will **not** produce output for five to ten minutes. That silence is correct behavior — the confirmation hold. Verify end to end:
@@ -104,15 +120,18 @@ After any intentional change to the machine's services:
 sonar baseline reanchor
 ```
 
+Reanchor is a merge, not a re-snapshot: your per-unit keys, ignore patterns and settings survive; units that are merely down or failed stay watched; only units whose files are actually gone drop out, and every drop is printed. New services appear as *candidates* — never added implicitly, because the baseline is hand-curated and auto-adding would undo your pruning in one command. Add them by name (`--add=x.service`, repeatable) or all at once (`--add-all`). The old file is backed up first, and the whole operation refuses to run over a corrupt baseline or an unreadable systemctl.
+
 This is a permanent chore, stated honestly: forget it once after intentionally stopping a service, and Sonar cries wolf about a change you made yourself. The tool's credibility with you depends on the baseline tracking your intent.
 
 ## Usage
 
 ```
 sonar status              # current diff state, cache age, confirmed conditions
+sonar doctor              # full self-check: config valid, systemctl reachable, state writable, hook present
 sonar baseline snapshot   # print a fresh baseline candidate to stdout
 sonar baseline snapshot --write   # write it (refuses overwrite without --force)
-sonar baseline reanchor   # force re-snapshot after intentional changes
+sonar baseline reanchor   # merge current state into the curated baseline (backup first)
 sonar --version
 ```
 
@@ -138,6 +157,7 @@ ignore = ["tmp-experiment"]   # substrings; matching units are never reported
 
 [timers]
 "weekly-sync.timer" = { grace = 7200 }   # seconds of slack beyond interval
+# "slow-backup.timer" = { max_run = 7200 }   # a job still starting after this is OVERRUN (default 24h, one-shots only — see What it detects)
 ```
 
 **What belongs where:** `[units]` is for services expected to be *running* continuously — daemons, bridges, agents. A baseline unit that is stopped (`DOWN`), failed (`FAILED`), or uninstalled (`MISSING`) is reported. One-shot services do **not** belong here — they are inactive by nature; what matters is whether their timer keeps firing, and that is what `[timers]` is for. The bootstrap snapshot gets this right automatically: it captures only services that were active at snapshot time.
@@ -150,6 +170,9 @@ Environment variables, all optional:
 |---|---|---|
 | `SONAR_MODE` | `transitions` | `transitions` or `off` |
 | `SONAR_CACHE_TTL` | `300` | seconds before systemd state is re-read |
+| `SONAR_SYSTEMCTL_BUDGET` | `3.5` | total seconds both systemctl passes may take — kept under the 5s hook timeout |
+| `SONAR_READ_FAILURE_TTL` | `30` | seconds a failed systemctl read is negatively cached |
+| `SONAR_MAX_RUN` | `86400` | default seconds a timer's one-shot job may run before OVERRUN |
 | `SONAR_BOOT_GRACE` | `600` | seconds of uptime before anything is reportable |
 | `SONAR_TIMER_GRACE` | `3600` | default slack for timers without explicit grace |
 | `SONAR_RESTART_BUDGET` | `3` | automatic restarts inside the window before a unit reads RESTLESS |
@@ -157,12 +180,12 @@ Environment variables, all optional:
 | `SONAR_RESEND_INTERVAL` | `14400` | seconds before a persistent condition is re-announced within a session (4h — same-day reminders) |
 | `SONAR_TOLD_TTL_DAYS` | `14` | days before an untouched per-session told-file is reaped |
 | `SONAR_STATE_DIR` | `~/.local/state/sonar` | evidence: cache, confirmations, told-state |
+| `SONAR_CONFIG_DIR` | `~/.config/sonar` | intent: the baseline |
 | `SONAR_RECOVERY_KEEP` | `86400` | seconds a cleared condition is retained so every session gets its all-clear |
 
 Machine-level defaults can also live in the baseline's `[settings]` table as `restart_budget` / `restart_window` (and `boot_grace` / `timer_grace`); per-unit `budget` / `window` keys override them for individual units.
 
-**Trust assumptions, stated once:** the baseline file is operator-curated input and its unit names are passed to `systemctl` as argv (after a `--` separator, so they can never read as options). All sessions on the machine share one machine-state file and one prompt channel — a same-user process that can write the state file can influence what sessions read. Requires systemd v235+ for restlessness detection (the `NRestarts` property); on older systemd the feature is silently absent, everything else works.
-| `SONAR_CONFIG_DIR` | `~/.config/sonar` | intent: the baseline |
+**Trust assumptions, stated once:** the baseline file is operator-curated input and its unit names are passed to `systemctl` as argv (after a `--` separator, so they can never read as options). All sessions on the machine share one machine-state file and one prompt channel — a same-user process that can write the state file can influence what sessions read. Requires systemd v235+ for restlessness detection (the `NRestarts` property); on older systemd the feature is silently absent, everything else works. `XDG_STATE_HOME` and `XDG_CONFIG_HOME` are honored when set; the `SONAR_*` variables override them.
 
 ## Platform support
 

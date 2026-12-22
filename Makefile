@@ -13,9 +13,10 @@ install: check
 		grep -q '$(HOOKDIR)' $(BINDIR)/sonar || { echo "PREFIX substitution failed"; exit 1; }; \
 		echo "share path substituted for PREFIX=$(PREFIX)"; \
 	fi
-	mkdir -p $(HOOKDIR)/adapters/devin
+	mkdir -p $(HOOKDIR)/adapters/devin $(HOOKDIR)/adapters/claude-code
 	cp adapters/devin/sonar-state.sh $(HOOKDIR)/adapters/devin/
-	chmod +x $(BINDIR)/sonar $(HOOKDIR)/sonar-state.py $(HOOKDIR)/adapters/devin/sonar-state.sh
+	cp adapters/claude-code/sonar-state.sh $(HOOKDIR)/adapters/claude-code/
+	chmod +x $(BINDIR)/sonar $(HOOKDIR)/sonar-state.py $(HOOKDIR)/adapters/devin/sonar-state.sh $(HOOKDIR)/adapters/claude-code/sonar-state.sh
 	@echo "installed: $(BINDIR)/sonar + $(HOOKDIR)/"
 	@echo "next: sonar baseline snapshot --write"
 
