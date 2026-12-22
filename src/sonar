@@ -55,9 +55,53 @@ def cmd_snapshot(args) -> int:
 
 
 def cmd_reanchor(args) -> int:
-    args.write = True
-    args.force = True
-    return cmd_snapshot(args)
+    """Merge a fresh snapshot into the curated baseline. Never destroys
+    curation: existing entries and their keys survive, down/failed units are
+    kept, only gone unit files drop out (and every drop is printed), new
+    units are candidates — added only when named or with --add-all."""
+    if not sonar_lib.BASELINE_FILE.exists():
+        print(f"no baseline at {sonar_lib.BASELINE_FILE} — run: sonar baseline snapshot --write")
+        return 1
+    try:
+        sonar_lib.tomllib.loads(sonar_lib.BASELINE_FILE.read_text())
+    except Exception as e:
+        # merging over a corrupt file would discard the curation inside it —
+        # the one thing reanchor exists to protect
+        print(f"baseline is not valid TOML — refusing to reanchor over it: {e}")
+        print("fix the file by hand, or remove it and snapshot fresh (the curation is lost either way)")
+        return 1
+    old = sonar_lib.load_baseline()
+    probe = sonar_lib.read_systemd_live(old)
+    if probe is None:
+        print("systemctl unreadable — refusing to reanchor blind (a failed read is not an empty system)")
+        return 1
+    snap = sonar_lib.snapshot_baseline()
+    if not snap["units"] and not snap["timers"] and (old["units"] or old["timers"]):
+        if not args.force:
+            print("snapshot is EMPTY — either systemctl is failing or everything is down.")
+            print("refusing to overwrite a non-empty baseline with nothing. use --force if you mean it.")
+            return 1
+    gone = {n for n, u in probe.get("units", {}).items() if u.get("load") == "not-found"}
+    gone |= {n for n, t in probe.get("timers", {}).items() if t.get("load") == "not-found"}
+    merged, report = sonar_lib.merge_reanchor(old, snap, gone, args.add or [], args.add_all)
+    backup = sonar_lib.BASELINE_FILE.with_suffix(f".backup-{time.strftime('%Y%m%d-%H%M%S')}")
+    backup.write_text(sonar_lib.BASELINE_FILE.read_text())
+    tmp = sonar_lib.BASELINE_FILE.with_suffix(f".tmp.{os.getpid()}")
+    tmp.write_text(sonar_lib.baseline_to_toml(merged))
+    tmp.replace(sonar_lib.BASELINE_FILE)
+    print(f"backup: {backup}")
+    print(f"kept: {report['kept_units']} units, {report['kept_timers']} timers (all per-unit keys preserved)")
+    for name in report["removed"]:
+        print(f"removed (unit file gone): {name}")
+    for name in report["added"]:
+        print(f"added: {name}")
+    if report["candidates"]:
+        print("candidates (NOT added — the baseline is curated):")
+        for name in report["candidates"]:
+            print(f"  {name}")
+        print("add them with: sonar baseline reanchor --add=<name>  (repeatable, or --add-all)")
+    print(f"written: {len(merged['units'])} units, {len(merged['timers'])} timers → {sonar_lib.BASELINE_FILE}")
+    return 0
 
 
 VERSION = "0.2.0"
@@ -73,7 +117,10 @@ def main() -> int:
     snap = bsub.add_parser("snapshot", help="capture current healthy state as baseline")
     snap.add_argument("--write", action="store_true", help="write to baseline file (refuses overwrite without --force)")
     snap.add_argument("--force", action="store_true")
-    reanchor = bsub.add_parser("reanchor", help="fresh re-snapshot after intentional service changes")
+    reanchor = bsub.add_parser("reanchor", help="merge current state into the curated baseline")
+    reanchor.add_argument("--add", action="append", help="add a candidate unit by name (repeatable)")
+    reanchor.add_argument("--add-all", action="store_true", help="add every candidate")
+    reanchor.add_argument("--force", action="store_true", help="allow empty-over-nonempty overwrite")
     args = p.parse_args()
     if args.cmd == "status":
         return cmd_status(args)

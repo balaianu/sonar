@@ -814,22 +814,102 @@ def _toml_str(s: str) -> str:
     return json.dumps(s)
 
 
+def _toml_val(v) -> str | None:
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, float):
+        return repr(v)
+    if isinstance(v, str):
+        return _toml_str(v)
+    if isinstance(v, list):
+        rendered = [_toml_val(x) for x in v]
+        if all(x is not None for x in rendered):
+            return "[" + ", ".join(rendered) + "]"
+    return None
+
+
+def _toml_inline(d: dict) -> str:
+    if not isinstance(d, dict) or not d:
+        return "{}"
+    parts = []
+    for k in sorted(d):
+        v = _toml_val(d[k])
+        if v is not None:
+            parts.append(f"{k} = {v}")
+    if not parts:
+        return "{}"
+    return "{ " + ", ".join(parts) + " }"
+
+
 def baseline_to_toml(base: dict) -> str:
+    # every key round-trips: the serializer is where curation either survives
+    # a reanchor or dies silently. unknown-but-scalar keys are carried too —
+    # forward-compatible with whatever the format grows next.
     lines = ["# Sonar baseline — curated expectation of this machine's service layer.",
              "# Reanchor after intentional changes: `sonar baseline reanchor`",
              "", "[settings]", "# boot_grace = 600", "# timer_grace = 3600"]
+    settings = base.get("settings", {})
+    for k in sorted(settings):
+        if k == "ignore":
+            continue
+        v = _toml_val(settings[k])
+        if v is not None:
+            lines.append(f"{k} = {v}")
     ignore = base.get("ignore", [])
     lines.append("ignore = [" + ", ".join(_toml_str(p) for p in ignore) + "]")
     lines.append("")
     lines.append("[units]")
     for u in sorted(base.get("units", {})):
-        lines.append(f'{_toml_str(u)} = {{}}')
+        lines.append(f'{_toml_str(u)} = {_toml_inline(base["units"][u])}')
     lines.append("")
     lines.append("[timers]")
     for t in sorted(base.get("timers", {})):
-        grace = base["timers"][t].get("grace")
-        if grace is not None:
-            lines.append(f'{_toml_str(t)} = {{ grace = {int(grace)} }}')
-        else:
-            lines.append(f'{_toml_str(t)} = {{}}')
+        lines.append(f'{_toml_str(t)} = {_toml_inline(base["timers"][t])}')
     return "\n".join(lines) + "\n"
+
+
+def merge_reanchor(old: dict, snap: dict, gone: set[str], add_names: list[str] | None = None,
+                   add_all: bool = False) -> tuple[dict, dict]:
+    """Merge a fresh snapshot into the existing baseline without destroying
+    curation. Returns (merged, report).
+
+    The covenant: existing entries keep their per-unit keys untouched; units
+    that are merely down or failed are KEPT (a reanchor mid-flux must never
+    silently unwatch); only units whose files are gone (not-found) drop out,
+    and every drop is named in the report. New active units are candidates —
+    never added implicitly, because the baseline is hand-curated by design
+    and auto-adding undoes the curation in one command.
+    """
+    add_names = add_names or []
+    merged = {
+        "units": dict(old.get("units", {})),
+        "timers": dict(old.get("timers", {})),
+        "ignore": list(old.get("ignore", [])),
+        "settings": dict(old.get("settings", {})),
+    }
+    removed = []
+    for name in sorted(gone):
+        if name in merged["units"]:
+            del merged["units"][name]
+            removed.append(name)
+        if name in merged["timers"]:
+            del merged["timers"][name]
+            removed.append(name)
+    candidates = sorted((set(snap.get("units", {})) | set(snap.get("timers", {})))
+                        - set(old.get("units", {})) - set(old.get("timers", {})))
+    added = []
+    for name in candidates:
+        if add_all or name in add_names:
+            target = "timers" if name.endswith(".timer") else "units"
+            merged[target][name] = dict(snap.get(target, {}).get(name, {}))
+            added.append(name)
+    report = {
+        "kept_units": len(old.get("units", {})) - len([r for r in removed if r in old.get("units", {})]),
+        "kept_timers": len(old.get("timers", {})) - len([r for r in removed if r in old.get("timers", {})]),
+        "removed": removed,
+        "candidates": [c for c in candidates if c not in added],
+        "added": added,
+    }
+    return merged, report

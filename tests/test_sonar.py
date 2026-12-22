@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
+from pathlib import Path
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
@@ -1023,3 +1024,149 @@ class TestFalseRecoveryGuards(unittest.TestCase):
             s.read_systemd_live = orig_read
         self.assertNotIn("job", state["timers"]["b.timer"],
                          "a changed Unit= must not wear the previous job's record")
+
+
+class TestReanchorMerge(unittest.TestCase):
+    """B2: reanchor must never destroy curation or silently unwatch."""
+
+    def test_existing_keys_preserved(self):
+        old = baseline(units={"a.service": {"budget": 9, "window": 120}}, settings={"boot_grace": 42})
+        old["ignore"] = ["pat"]
+        merged, _ = s.merge_reanchor(old, {"units": {"a.service": {}}, "timers": {}}, set())
+        self.assertEqual(merged["units"]["a.service"], {"budget": 9, "window": 120})
+        self.assertEqual(merged["ignore"], ["pat"])
+        self.assertEqual(merged["settings"]["boot_grace"], 42)
+
+    def test_down_or_failed_unit_kept(self):
+        # the silent-unwatching trap: a unit merely DOWN at reanchor time must
+        # stay in the baseline — snapshot only captures the active
+        old = baseline(units={"down.service": {}, "failed.service": {}})
+        snap = {"units": {}, "timers": {}}  # both absent from the active capture
+        merged, report = s.merge_reanchor(old, snap, set())
+        self.assertIn("down.service", merged["units"])
+        self.assertIn("failed.service", merged["units"])
+        self.assertEqual(report["removed"], [])
+
+    def test_gone_unit_removed_and_reported(self):
+        old = baseline(units={"gone.service": {}, "kept.service": {}})
+        merged, report = s.merge_reanchor(old, {"units": {"kept.service": {}}, "timers": {}}, {"gone.service"})
+        self.assertNotIn("gone.service", merged["units"])
+        self.assertIn("kept.service", merged["units"])
+        self.assertEqual(report["removed"], ["gone.service"])
+
+    def test_candidates_never_added_implicitly(self):
+        # the curation covenant: auto-adding undoes hand-pruning in one command
+        old = baseline(units={"a.service": {}})
+        snap = {"units": {"a.service": {}, "noise1.service": {}, "noise2.service": {}}, "timers": {}}
+        merged, report = s.merge_reanchor(old, snap, set())
+        self.assertNotIn("noise1.service", merged["units"])
+        self.assertEqual(sorted(report["candidates"]), ["noise1.service", "noise2.service"])
+
+    def test_add_by_name_and_add_all(self):
+        old = baseline(units={"a.service": {}})
+        snap = {"units": {"a.service": {}, "n1.service": {}, "n2.service": {}}, "timers": {"t.timer": {}}}
+        merged, report = s.merge_reanchor(old, snap, set(), add_names=["n1.service"])
+        self.assertIn("n1.service", merged["units"])
+        self.assertNotIn("n2.service", merged["units"])
+        merged2, _ = s.merge_reanchor(old, snap, set(), add_all=True)
+        self.assertIn("n2.service", merged2["units"])
+        self.assertIn("t.timer", merged2["timers"])
+
+    def test_timer_candidates_route_to_timers(self):
+        merged, _ = s.merge_reanchor(baseline(), {"units": {}, "timers": {"x.timer": {}}}, set(), add_all=True)
+        self.assertIn("x.timer", merged["timers"])
+        self.assertNotIn("x.timer", merged["units"])
+
+
+class TestReanchorCLI(unittest.TestCase):
+    """The destruction guards, end to end through the CLI command."""
+
+    def setUp(self):
+        import importlib.util, importlib.machinery
+        loader = importlib.machinery.SourceFileLoader("sonar_cli", os.path.join(os.path.dirname(__file__), "..", "src", "sonar"))
+        spec = importlib.util.spec_from_loader("sonar_cli", loader)
+        self.cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.cli)
+        self.confdir = tempfile.mkdtemp(prefix="sonar-test-reanchor-")
+        self.orig_file = s.BASELINE_FILE
+        self.orig_dir = s.CONFIG_DIR
+        s.CONFIG_DIR = Path(self.confdir)
+        s.BASELINE_FILE = Path(self.confdir) / "baseline.toml"
+        self.cli.sonar_lib.BASELINE_FILE = s.BASELINE_FILE
+        self.cli.sonar_lib.CONFIG_DIR = s.CONFIG_DIR
+
+    def tearDown(self):
+        s.BASELINE_FILE = self.orig_file
+        s.CONFIG_DIR = self.orig_dir
+        shutil.rmtree(self.confdir, ignore_errors=True)
+
+    class _args:
+        add = None
+        add_all = False
+        force = False
+
+    def _write_baseline(self, text):
+        s.BASELINE_FILE.write_text(text)
+
+    def _valid_baseline(self):
+        return '[settings]\nignore = ["pat"]\n\n[units]\n"a.service" = { budget = 9 }\n"gone.service" = {}\n'
+
+    def _mock_live(self):
+        # gone.service is not-found; a.service is active; everything probeable
+        return {"ts": NOW, "units": {"a.service": {"load": "loaded"}, "gone.service": {"load": "not-found"}},
+                "timers": {}}
+
+    def _mock_snap(self):
+        return {"units": {"a.service": {}, "noise.service": {}}, "timers": {}, "ignore": []}
+
+    def test_backup_created_and_curation_survives(self):
+        self._write_baseline(self._valid_baseline())
+        orig_read, orig_snap = s.read_systemd_live, s.snapshot_baseline
+        s.read_systemd_live = lambda b: self._mock_live()
+        s.snapshot_baseline = lambda: self._mock_snap()
+        try:
+            rc = self.cli.cmd_reanchor(self._args())
+        finally:
+            s.read_systemd_live, s.snapshot_baseline = orig_read, orig_snap
+        self.assertEqual(rc, 0)
+        backups = list(Path(self.confdir).glob("baseline.backup-*"))
+        self.assertEqual(len(backups), 1, "exactly one timestamped backup per reanchor")
+        self.assertEqual(backups[0].read_text(), self._valid_baseline())
+        merged = s.load_baseline()
+        self.assertEqual(merged["units"]["a.service"], {"budget": 9})
+        self.assertNotIn("gone.service", merged["units"])
+        self.assertNotIn("noise.service", merged["units"], "candidates must not auto-add")
+
+    def test_corrupt_baseline_refused(self):
+        self._write_baseline("this is not = = toml [[[")
+        rc = self.cli.cmd_reanchor(self._args())
+        self.assertEqual(rc, 1)
+        self.assertEqual(s.BASELINE_FILE.read_text(), "this is not = = toml [[[",
+                         "a corrupt baseline must be left exactly as found")
+
+    def test_empty_snapshot_over_nonempty_refused(self):
+        self._write_baseline(self._valid_baseline())
+        orig_read, orig_snap = s.read_systemd_live, s.snapshot_baseline
+        s.read_systemd_live = lambda b: self._mock_live()
+        s.snapshot_baseline = lambda: {"units": {}, "timers": {}, "ignore": []}
+        before = s.BASELINE_FILE.read_text()
+        try:
+            rc = self.cli.cmd_reanchor(self._args())
+        finally:
+            s.read_systemd_live, s.snapshot_baseline = orig_read, orig_snap
+        self.assertEqual(rc, 1)
+        self.assertEqual(s.BASELINE_FILE.read_text(), before,
+                         "an empty snapshot must never overwrite curation without --force")
+
+    def test_systemctl_failure_refused(self):
+        self._write_baseline(self._valid_baseline())
+        orig_read = s.read_systemd_live
+        s.read_systemd_live = lambda b: None
+        before = s.BASELINE_FILE.read_text()
+        try:
+            rc = self.cli.cmd_reanchor(self._args())
+        finally:
+            s.read_systemd_live = orig_read
+        self.assertEqual(rc, 1)
+        self.assertEqual(s.BASELINE_FILE.read_text(), before,
+                         "a failed read is not an empty system — reanchor must refuse blind")
