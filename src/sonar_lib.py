@@ -445,7 +445,10 @@ def validate_baseline_data(data: dict) -> tuple[dict, list[dict]]:
         for k, v in raw_settings.items():
             if k == "ignore":
                 continue
-            if k in NUMERIC_SETTINGS and _num(v, None) is None:
+            if k not in NUMERIC_SETTINGS:
+                problems.append({"fatal": False, "msg": f'settings.{k} is not a known key — a typo here silently does nothing'})
+                continue
+            if _num(v, None) is None:
                 problems.append({"fatal": False, "msg": f"settings.{k} must be a positive number — key ignored"})
                 continue
             clean["settings"][k] = v
@@ -482,7 +485,10 @@ def validate_baseline_data(data: dict) -> tuple[dict, list[dict]]:
                 continue
             good = {}
             for k, v in cfg.items():
-                if k in numeric_keys and _num(v, None) is None:
+                if k not in numeric_keys:
+                    problems.append({"fatal": False, "msg": f'{section} entry "{name}": unknown key "{k}" — a typo here silently does nothing'})
+                    continue
+                if _num(v, None) is None:
                     problems.append({"fatal": False, "msg": f'{section} entry "{name}": {k} must be a positive number — key ignored'})
                     continue
                 good[k] = v
@@ -652,7 +658,7 @@ def compute_events(state: dict, baseline: dict, series: dict | None = None, outc
                     applies = job.get("active") == "activating"
                 if applies and run_start and now - run_start > threshold:
                     events.append({"kind": "timer_job_overrun", "unit": timer, "job": jobname,
-                                   "elapsed_h": round((now - run_start) / 3600, 1)})
+                                   "elapsed_s": round(now - run_start)})
                 oc = outcomes.get(timer) if isinstance(outcomes, dict) else None
                 if isinstance(oc, dict) and oc.get("result") not in (None, "", "success"):
                     events.append({"kind": "timer_job_failed", "unit": timer,
@@ -866,7 +872,10 @@ def render_line(events: list[dict]) -> str:
             result_txt = result if re.fullmatch(r"[a-z-]+", result) else "failure"
             parts.append(f"{_clean(e.get('job', ''))} FAILED ({result_txt}, job of {unit})")
         elif e["kind"] == "timer_job_overrun":
-            parts.append(f"{_clean(e.get('job', ''))} OVERRUN (running {e.get('elapsed_h', '?')}h, job of {unit})")
+            es = e.get("elapsed_s")
+            age = f"{round(es / 3600, 1)}h" if isinstance(es, (int, float)) and es >= 3600 else (
+                f"{max(1, round(es / 60))}m" if isinstance(es, (int, float)) else "?")
+            parts.append(f"{_clean(e.get('job', ''))} OVERRUN (running {age}, job of {unit})")
         elif e["kind"] == "unit_restless":
             line = f"{unit} RESTLESS ({e['count']} restarts in {e['window_min']}m"
             if e.get("auto_restart"):
@@ -898,8 +907,8 @@ def sense(session_id: str, mode: str = "transitions") -> str:
         grace = _num(baseline.get("settings", {}).get("boot_grace", BOOT_GRACE), BOOT_GRACE)
         if _read_uptime() < grace:
             return ""
-        config_evs = [{"kind": "config_error", "unit": "baseline", "fatal": p["fatal"], "msg": p["msg"]}
-                      for p in problems]
+        config_evs = [{"kind": "config_error", "unit": f"baseline#{i}", "fatal": p["fatal"], "msg": p["msg"]}
+                      for i, p in enumerate(problems)]
         fatal = any(p["fatal"] for p in problems)
         if fatal:
             # blind: no evaluation, no conclusions — only the self-report
@@ -919,26 +928,39 @@ def sense(session_id: str, mode: str = "transitions") -> str:
         return ""
 
 
+# Desktop-session plumbing and per-boot transients: visible when broken by
+# other means, never service-layer intent. Snapshot filters them loudly.
+SNAPSHOT_NOISE_PREFIXES = ("run-", "gnome-", "gvfs-", "gvfsd-", "xdg-", "evolution-", "geoclue-", "hc-")
+
+
+def is_noise_unit(name: str) -> bool:
+    return name.startswith(SNAPSHOT_NOISE_PREFIXES)
+
+
 def snapshot_baseline() -> dict:
     """Capture current healthy state as a baseline candidate. Uses list-units
     here (not show) because discovery is the point — only active services and
-    all timers are candidates."""
+    all timers are candidates. read_failed distinguishes a broken systemctl
+    from a genuinely empty system — writing the first as a baseline would be
+    blindness written down as intent."""
     try:
         out = subprocess.run(
             ["systemctl", "--user", "--no-pager", "list-units", "--type=service", "--output=json"],
             capture_output=True, text=True, timeout=15,
         )
         units_raw = json.loads(out.stdout) if out.returncode == 0 and out.stdout.strip() else []
+        units_failed = out.returncode != 0
     except Exception:
-        units_raw = []
+        units_raw, units_failed = [], True
     try:
         tout = subprocess.run(
             ["systemctl", "--user", "--no-pager", "list-timers", "--all", "--no-legend"],
             capture_output=True, text=True, timeout=15,
         )
         lines = tout.stdout.splitlines() if tout.returncode == 0 else []
+        timers_failed = tout.returncode != 0
     except Exception:
-        lines = []
+        lines, timers_failed = [], True
     units = {u["unit"]: {} for u in units_raw
              if isinstance(u, dict) and u.get("active") == "active"}
     timers = {}
@@ -947,7 +969,7 @@ def snapshot_baseline() -> dict:
             if tok.endswith(".timer"):
                 timers[tok] = {}
                 break
-    return {"units": units, "timers": timers, "ignore": []}
+    return {"units": units, "timers": timers, "ignore": [], "read_failed": units_failed and timers_failed}
 
 
 def _toml_str(s: str) -> str:
@@ -1008,6 +1030,57 @@ def baseline_to_toml(base: dict) -> str:
     for t in sorted(base.get("timers", {})):
         lines.append(f'{_toml_str(t)} = {_toml_inline(base["timers"][t])}')
     return "\n".join(lines) + "\n"
+
+
+def reanchor_text_edit(text: str, removed: list, added_units: list, added_timers: list) -> tuple:
+    """Surgical reanchor: delete lines for units whose files are gone, append
+    added entries to their sections, leave every other byte — comments,
+    ordering, hand-tuned values — exactly as curated. Returns (new_text,
+    changed). The alternative, regenerating the file from parsed data, erases
+    the comments that record WHY units were kept or cut."""
+    lines = text.splitlines(keepends=True)
+    removed = set(removed)
+    out, changed = [], False
+    section = None
+    entries = {"[units]": list(added_units), "[timers]": list(added_timers)}
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            if section in entries and entries[section]:
+                for name in entries.pop(section):
+                    out.append(f'"{name}" = {{}}\n')
+                    changed = True
+            section = stripped
+            out.append(line)
+            i += 1
+            continue
+        if section in ("[units]", "[timers]") and stripped.startswith('"'):
+            m = re.match(r'^"((?:[^"\\]|\\.)+)"', stripped)
+            if m:
+                name = m.group(1)
+                if name in removed:
+                    # entry may span lines if braces are unbalanced — consume them
+                    depth = line.count("{") - line.count("}")
+                    i += 1
+                    while depth > 0 and i < len(lines):
+                        depth += lines[i].count("{") - lines[i].count("}")
+                        i += 1
+                    changed = True
+                    continue
+        out.append(line)
+        i += 1
+    for sec in ("[units]", "[timers]"):
+        if sec in entries and entries[sec]:
+            if not out or not out[-1].endswith("\n"):
+                out.append("\n")
+            if sec not in text:
+                out.append(f"\n{sec}\n")
+            for name in entries[sec]:
+                out.append(f'"{name}" = {{}}\n')
+                changed = True
+    return "".join(out), changed
 
 
 def merge_reanchor(old: dict, snap: dict, gone: set[str], add_names: list[str] | None = None,

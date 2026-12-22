@@ -58,20 +58,36 @@ def cmd_status(_args) -> int:
 
 def cmd_snapshot(args) -> int:
     base = sonar_lib.snapshot_baseline()
-    # systemd runtime transients (run-*) are noise by construction — they are
-    # per-boot ephemera, never service-layer intent. filtered loudly, never
-    # silently: the operator must know what the snapshot chose to drop.
-    noise = sorted(u for u in base["units"] if u.startswith("run-"))
+    if base.get("read_failed"):
+        print("systemctl is failing — a snapshot now would record blindness as intent. refusing.",
+              file=sys.stderr)
+        return 1
+    # session plumbing and per-boot transients are noise by construction —
+    # never service-layer intent. filtered loudly, never silently: the
+    # operator must know what the snapshot chose to drop.
+    noise = sorted(u for u in base["units"] if sonar_lib.is_noise_unit(u))
     for u in noise:
         del base["units"][u]
     if noise:
-        print(f"filtered {len(noise)} transient run-* units as noise: {', '.join(noise[:5])}{'…' if len(noise) > 5 else ''}",
+        print(f"filtered {len(noise)} noise-shaped units (desktop plumbing / transients):",
+              file=sys.stderr)
+        for u in noise:
+            print(f"  {u}", file=sys.stderr)
+        print("any of them can be re-added to the baseline by hand — this filter is only the default",
               file=sys.stderr)
     toml_text = sonar_lib.baseline_to_toml(base)
     if args.write:
         sonar_lib.CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        if sonar_lib.BASELINE_FILE.exists() and not args.force:
-            print(f"baseline exists at {sonar_lib.BASELINE_FILE} — use --force to overwrite")
+        if sonar_lib.BASELINE_FILE.exists():
+            if not args.force:
+                print(f"baseline exists at {sonar_lib.BASELINE_FILE} — use --force to overwrite")
+                return 1
+            backup = sonar_lib.BASELINE_FILE.with_suffix(f".backup-{time.strftime('%Y%m%d-%H%M%S')}")
+            backup.write_text(sonar_lib.BASELINE_FILE.read_text())
+            print(f"backup: {backup}")
+        if not base["units"] and not base["timers"]:
+            print("snapshot is EMPTY — nothing active is worth watching. refusing to write an empty baseline.",
+                  file=sys.stderr)
             return 1
         tmp = sonar_lib.BASELINE_FILE.with_suffix(".tmp")
         tmp.write_text(toml_text)
@@ -110,7 +126,7 @@ def cmd_doctor(_args) -> int:
         print(f"✓ systemctl readable: {len(probe.get('units', {}))} units, {len(probe.get('timers', {}))} timers probed")
         for n in missing_units + missing_timers:
             print(f"  note: {n} not visible to systemctl (missing or garbage-collected)")
-    print(f"✓ state dir: {sonar_lib.STATE_DIR}" if sonar_lib.STATE_DIR.exists() or True else "")
+    print(f"✓ state dir: {sonar_lib.STATE_DIR}")
     try:
         sonar_lib.STATE_DIR.mkdir(parents=True, exist_ok=True)
         probe_file = sonar_lib.STATE_DIR / ".doctor-probe"
@@ -129,14 +145,32 @@ def cmd_doctor(_args) -> int:
         print("✗ hook not installed — run: make install")
         rc = 1
     if rc == 0:
-        registered = hook_registered(share)
-        if registered is True:
-            print("✓ adapter registered in devin hook config")
-        elif registered is False:
-            print("✗ devin hook config has no sonar adapter — wire it per README")
+        checks = [(hook_registered(share), "devin"), (hook_registered_claude(share), "claude-code")]
+        wired = [name for res, name in checks if res is True]
+        unknown = [name for res, name in checks if res is None]
+        if wired:
+            print(f"✓ adapter registered in {', '.join(wired)} hook config")
+        elif unknown and not any(res is False for res, _ in checks):
+            print("? no agent hook config readable — registration unverifiable")
+        else:
+            print("✗ no agent hook config wires a sonar adapter — the sense never reaches sessions")
             rc = 1
-        # None: no devin config readable — nothing to check against, not a failure
     return rc
+
+
+def hook_registered_claude(share):
+    """Same check for Claude Code's settings.json — plain stdout needs no
+    envelope there, but the wiring still has to exist."""
+    cfg = os.path.expanduser("~/.claude/settings.json")
+    try:
+        data = json.load(open(cfg))
+    except Exception:
+        return None
+    for entry in data.get("hooks", {}).get("UserPromptSubmit", []):
+        for h in entry.get("hooks", []):
+            if "sonar" in h.get("command", "") and "sonar-state" in h.get("command", ""):
+                return True
+    return False
 
 
 def hook_registered(share):
@@ -155,42 +189,54 @@ def hook_registered(share):
 
 
 def cmd_reanchor(args) -> int:
-    """Merge a fresh snapshot into the curated baseline. Never destroys
-    curation: existing entries and their keys survive, down/failed units are
-    kept, only gone unit files drop out (and every drop is printed), new
-    units are candidates — added only when named or with --add-all."""
+    """Merge a fresh snapshot into the curated baseline by editing the text
+    in place. Never destroys curation: comments, ordering and hand-tuned
+    values survive byte-for-byte; down/failed units are kept; only units
+    whose files are actually gone drop out (every drop printed); new units
+    are candidates — added only when named or with --add-all. No write at
+    all when nothing changes."""
     if not sonar_lib.BASELINE_FILE.exists():
         print(f"no baseline at {sonar_lib.BASELINE_FILE} — run: sonar baseline snapshot --write")
         return 1
+    text = sonar_lib.BASELINE_FILE.read_text()
     try:
-        sonar_lib.tomllib.loads(sonar_lib.BASELINE_FILE.read_text())
+        sonar_lib.tomllib.loads(text)
     except Exception as e:
         # merging over a corrupt file would discard the curation inside it —
         # the one thing reanchor exists to protect
         print(f"baseline is not valid TOML — refusing to reanchor over it: {e}")
         print("fix the file by hand, or remove it and snapshot fresh (the curation is lost either way)")
         return 1
-    old = sonar_lib.load_baseline()
+    old, val_problems = sonar_lib.load_baseline_checked()
     probe = sonar_lib.read_systemd_live(old)
     if probe is None:
         print("systemctl unreadable — refusing to reanchor blind (a failed read is not an empty system)")
         return 1
     snap = sonar_lib.snapshot_baseline()
-    if not snap["units"] and not snap["timers"] and (old["units"] or old["timers"]):
-        if not args.force:
-            print("snapshot is EMPTY — either systemctl is failing or everything is down.")
-            print("refusing to overwrite a non-empty baseline with nothing. use --force if you mean it.")
-            return 1
+    if snap.get("read_failed"):
+        print("systemctl snapshot failing — refusing to reanchor blind")
+        return 1
     gone = {n for n, u in probe.get("units", {}).items() if u.get("load") == "not-found"}
     gone |= {n for n, t in probe.get("timers", {}).items() if t.get("load") == "not-found"}
     merged, report = sonar_lib.merge_reanchor(old, snap, gone, args.add or [], args.add_all)
-    backup = sonar_lib.BASELINE_FILE.with_suffix(f".backup-{time.strftime('%Y%m%d-%H%M%S')}")
-    backup.write_text(sonar_lib.BASELINE_FILE.read_text())
-    tmp = sonar_lib.BASELINE_FILE.with_suffix(f".tmp.{os.getpid()}")
-    tmp.write_text(sonar_lib.baseline_to_toml(merged))
-    tmp.replace(sonar_lib.BASELINE_FILE)
-    print(f"backup: {backup}")
-    print(f"kept: {report['kept_units']} units, {report['kept_timers']} timers (all per-unit keys preserved)")
+    unknown_adds = [n for n in (args.add or []) if n not in report["added"] and n not in old.get("units", {}) and n not in old.get("timers", {})]
+    if unknown_adds:
+        print(f"not candidates, not added: {', '.join(unknown_adds)}", file=sys.stderr)
+        print("(candidates are active units not already in the baseline — check the name)", file=sys.stderr)
+        return 1
+    added_units = [n for n in report["added"] if not n.endswith(".timer")]
+    added_timers = [n for n in report["added"] if n.endswith(".timer")]
+    new_text, changed = sonar_lib.reanchor_text_edit(text, report["removed"], added_units, added_timers)
+    if not changed:
+        print("nothing to change — baseline already matches reality. no write, no backup needed.")
+    else:
+        backup = sonar_lib.BASELINE_FILE.with_suffix(f".backup-{time.strftime('%Y%m%d-%H%M%S')}")
+        backup.write_text(text)
+        tmp = sonar_lib.BASELINE_FILE.with_suffix(f".tmp.{os.getpid()}")
+        tmp.write_text(new_text)
+        tmp.replace(sonar_lib.BASELINE_FILE)
+        print(f"backup: {backup}")
+    print(f"kept: {report['kept_units']} units, {report['kept_timers']} timers (comments, order and keys untouched)")
     for name in report["removed"]:
         print(f"removed (unit file gone): {name}")
     for name in report["added"]:
@@ -200,7 +246,8 @@ def cmd_reanchor(args) -> int:
         for name in report["candidates"]:
             print(f"  {name}")
         print("add them with: sonar baseline reanchor --add=<name>  (repeatable, or --add-all)")
-    print(f"written: {len(merged['units'])} units, {len(merged['timers'])} timers → {sonar_lib.BASELINE_FILE}")
+    if val_problems:
+        print(f"note: {len(val_problems)} validation problem(s) in the baseline — run: sonar doctor")
     return 0
 
 

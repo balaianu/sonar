@@ -11,7 +11,7 @@ Service-state awareness for agents. It senses, it never acts.
 Sonar is a smoke detector for the systemd user-service layer: a curated baseline of the services and timers a machine is expected to run, plus a hook that speaks when reality diverges from it — and otherwise not at all. A healthy machine produces zero output. Silence is the product.
 
 ```
-[service-state] backup-agent.service FAILED · weekly-sync.timer missed beat (last 2d04h ago)
+[service-state] nightly-backup.service FAILED (exit-code, job of backup.timer) · syncthing.service DOWN
 ```
 
 ## Who this is for — and the honest limitation
@@ -24,9 +24,9 @@ Why the agent as consumer at all, when a five-line cron job with `notify-send` e
 
 ```
 make install                                    # CLI + hook core + adapters under ~/.local
-sonar doctor                                    # self-check: all five checks should pass
 sonar baseline snapshot --write                 # capture what is active now
 $EDITOR ~/.config/sonar/baseline.toml           # curate: prune debris, keep only what you expect
+sonar doctor                                    # self-check: all six checks should pass
 ```
 
 Then wire the hook for your agent ([below](#wire-the-hook--the-step-that-makes-it-real)) — without it, everything above is inert. To see it work end to end, follow [Verify it works](#verify-it-works--expect-the-hold): expect a 5–10 minute hold before a fresh failure announces, that is the design.
@@ -52,7 +52,7 @@ What it does not detect, honestly: a service that is running but deadlocked inte
 - Notify on a schedule — output is transitions-only
 - Nag — a condition is announced once per session, then re-surfaced at most every 4 hours while it persists (same-day reminders for long-lived sessions whose memory of the first line may have scrolled away); recovery silences it completely
 - Cry wolf at boot — nothing is reportable within the boot grace window, and timer misses are only counted when the machine's uptime covers the whole miss window
-- Block on systemctl — systemd state is cached (TTL 5 minutes). The hook runs on every prompt submit and costs the Python interpreter startup (~15–40ms) plus, cache-warm, under a millisecond of reading; once per TTL the refresh happens inline and adds one batched `systemctl show` (tens of milliseconds). If systemctl itself hangs or fails, the cache serves stale and the watchdog degrades to silence — never to cost, never to false alarms
+- Block on systemctl — systemd state is cached (TTL 5 minutes). The hook runs on every prompt submit and costs the Python interpreter startup (~15–40ms) plus, cache-warm, under a millisecond of reading; once per TTL the refresh happens inline and adds one batched `systemctl show` (tens of milliseconds). If systemctl itself hangs or fails, the cache serves stale and the watchdog degrades to silence — never to false alarms. The cost ceiling is bounded and stated: both systemctl passes together are capped at `SONAR_SYSTEMCTL_BUDGET` (default 3.5s, under the 5s hook timeout), and a failed read is negatively cached for 30s, so a broken systemd cannot cost even that on every prompt
 - Leak — everything Sonar writes lives in two XDG directories and either expires or is rewritten whole. The state dir is safe to delete wholesale at any time
 
 ## Install
@@ -69,7 +69,7 @@ Two environment caveats that decide whether anything works at all:
 - `make install` puts the CLI in `~/.local/bin` — if that directory is not on your `PATH` (common on minimal setups), add it first.
 - `systemctl --user` requires an active user session. On headless machines where you log in only occasionally, run `loginctl enable-linger` — without it the user service manager itself may not be running, and there is nothing to sense.
 
-The snapshot captures what is active **right now** — a point-in-time picture of a moving target. Before writing it, glance at `systemctl --user list-units` and make sure the machine is in a representative state. Then curate `~/.config/sonar/baseline.toml`: prune experiment debris, trim timers you don't care about, adjust grace periods. The baseline is yours — Sonar only knows what you tell it to expect.
+The snapshot captures what is active **right now** — a point-in-time picture of a moving target — minus desktop-session plumbing and per-boot transients (`gnome-*`, `gvfs-*`, `xdg-*`, `run-*` and the like), which are filtered and printed so nothing is dropped silently. Anything filtered can be re-added by hand; the filter is only the default. Before writing it, glance at `systemctl --user list-units` and make sure the machine is in a representative state. Then curate `~/.config/sonar/baseline.toml`: prune experiment debris, trim timers you don't care about, adjust grace periods. The baseline is yours — Sonar only knows what you tell it to expect.
 
 ### Wire the hook — the step that makes it real
 
@@ -104,10 +104,10 @@ For Claude Code, register `adapters/claude-code/sonar-state.sh` as a `UserPrompt
 
 The trap in testing Sonar: a failure you create right now will **not** produce output for five to ten minutes. That silence is correct behavior — the confirmation hold. Verify end to end:
 
-1. Create a scratch failure: copy any service file to `~/.config/systemd/user/sonar-test.service`, add it to your baseline `[units]`, then make it fail (`systemctl --user start` a unit with a bogus ExecStart).
-2. `sonar status` shows the condition immediately in the pre-hold diff — use this to confirm detection is wired correctly, without waiting.
-3. Within ten minutes, submit any prompt in a hooked agent session. The `[service-state]` line appears attached to your prompt's response.
-4. Fix the unit. The next prompt produces `[service-state] sonar-test.service recovered`.
+1. Create a scratch failure: copy any service file to `~/.config/systemd/user/sonar-test.service`, run `systemctl --user daemon-reload`, add it to your baseline `[units]`, then make it fail (`systemctl --user start` a unit with a bogus ExecStart).
+2. `sonar status` shows the condition in the pre-hold diff — use this to confirm detection is wired correctly, without waiting. Note the state cache: systemd is re-read at most once per `SONAR_CACHE_TTL` (default 5 minutes), so a brand-new condition can be invisible to status until the next refresh — for live tests, point `SONAR_CACHE_TTL=5` and a scratch `SONAR_STATE_DIR` at it.
+3. Within ten minutes of the condition first being seen, submit any prompt in a hooked agent session. The `[service-state]` line appears attached to your prompt's response.
+4. Fix the unit. A prompt after the next cache refresh produces `[service-state] sonar-test.service recovered`.
 5. Remove the scratch service and its baseline entry.
 
 If step 3 produces nothing after ten minutes: check that the hook fires at all (your agent's hook debug facilities), that the adapter path is correct, and that `sonar status` still shows the condition — the adapter only repeats what the library sees.
@@ -120,7 +120,7 @@ After any intentional change to the machine's services:
 sonar baseline reanchor
 ```
 
-Reanchor is a merge, not a re-snapshot: your per-unit keys, ignore patterns and settings survive; units that are merely down or failed stay watched; only units whose files are actually gone drop out, and every drop is printed. New services appear as *candidates* — never added implicitly, because the baseline is hand-curated and auto-adding would undo your pruning in one command. Add them by name (`--add=x.service`, repeatable) or all at once (`--add-all`). The old file is backed up first, and the whole operation refuses to run over a corrupt baseline or an unreadable systemctl.
+Reanchor edits the file **in place**, it does not regenerate it: your comments, ordering, per-unit keys, ignore patterns and settings survive byte-for-byte — even values the validator disagrees with (it complains loudly instead of laundering them away). Units that are merely down or failed stay watched; only units whose files are actually gone drop out, and every drop is printed. Nothing is written at all when nothing changes. New services appear as *candidates* — never added implicitly, because the baseline is hand-curated and auto-adding would undo your pruning in one command. Add them by name (`--add=x.service`, repeatable) or all at once (`--add-all`). The old file is backed up first, and the whole operation refuses to run over a corrupt baseline or an unreadable systemctl.
 
 This is a permanent chore, stated honestly: forget it once after intentionally stopping a service, and Sonar cries wolf about a change you made yourself. The tool's credibility with you depends on the baseline tracking your intent.
 
@@ -160,7 +160,7 @@ ignore = ["tmp-experiment"]   # substrings; matching units are never reported
 # "slow-backup.timer" = { max_run = 7200 }   # a job still starting after this is OVERRUN (default 24h, one-shots only — see What it detects)
 ```
 
-**What belongs where:** `[units]` is for services expected to be *running* continuously — daemons, bridges, agents. A baseline unit that is stopped (`DOWN`), failed (`FAILED`), or uninstalled (`MISSING`) is reported. One-shot services do **not** belong here — they are inactive by nature; what matters is whether their timer keeps firing, and that is what `[timers]` is for. The bootstrap snapshot gets this right automatically: it captures only services that were active at snapshot time.
+**What belongs where:** `[units]` is for services expected to be *running* continuously — daemons, bridges, agents. A baseline unit that is stopped (`DOWN`), failed (`FAILED`), or uninstalled (`MISSING`) is reported. One-shot services do **not** belong here — they are inactive by nature; what matters is whether their timer keeps firing **and whether the job it triggers ends in success**, both of which are what `[timers]` watches. The bootstrap snapshot gets this right automatically: it captures only services that were active at snapshot time.
 
 ## Configuration
 

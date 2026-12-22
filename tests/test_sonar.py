@@ -868,6 +868,19 @@ class TestTimerRender(unittest.TestCase):
         self.assertIn("e.service", line)
 
 
+class TestOverrunRenderAge(unittest.TestCase):
+    """F8: short max_run values must not print 0.0h."""
+
+    def test_minutes_below_an_hour(self):
+        line = s.render_line([{"kind": "timer_job_overrun", "unit": "x.timer", "job": "x.service", "elapsed_s": 1500}])
+        self.assertIn("25m", line)
+        self.assertNotIn("0.0h", line)
+
+    def test_hours_at_or_above_an_hour(self):
+        line = s.render_line([{"kind": "timer_job_overrun", "unit": "x.timer", "job": "x.service", "elapsed_s": 5400}])
+        self.assertIn("1.5h", line)
+
+
 class TestFalseRecoveryGuards(unittest.TestCase):
     """R1-R3 review regressions, tested through filter_for_session — the
     event-level tests cannot see a false 'recovered'."""
@@ -1142,11 +1155,28 @@ class TestReanchorCLI(unittest.TestCase):
         self.assertEqual(s.BASELINE_FILE.read_text(), "this is not = = toml [[[",
                          "a corrupt baseline must be left exactly as found")
 
-    def test_empty_snapshot_over_nonempty_refused(self):
+    def test_empty_snapshot_removes_nothing_alive(self):
+        # merge semantics: removal only ever comes from probe not-found, never
+        # from snapshot emptiness — a mid-flux moment cannot unwatch anything
+        self._write_baseline(self._valid_baseline())
+        orig_read, orig_snap = s.read_systemd_live, s.snapshot_baseline
+        live = self._mock_live()
+        live["units"]["a.service"] = {"load": "loaded"}  # a.service merely down, not gone
+        s.read_systemd_live = lambda b: live
+        s.snapshot_baseline = lambda: {"units": {}, "timers": {}, "ignore": []}
+        try:
+            rc = self.cli.cmd_reanchor(self._args())
+        finally:
+            s.read_systemd_live, s.snapshot_baseline = orig_read, orig_snap
+        self.assertEqual(rc, 0)
+        text = s.BASELINE_FILE.read_text()
+        self.assertIn('"a.service"', text, "a merely-down unit must survive an empty snapshot")
+
+    def test_read_failed_snapshot_refused(self):
         self._write_baseline(self._valid_baseline())
         orig_read, orig_snap = s.read_systemd_live, s.snapshot_baseline
         s.read_systemd_live = lambda b: self._mock_live()
-        s.snapshot_baseline = lambda: {"units": {}, "timers": {}, "ignore": []}
+        s.snapshot_baseline = lambda: {"units": {}, "timers": {}, "ignore": [], "read_failed": True}
         before = s.BASELINE_FILE.read_text()
         try:
             rc = self.cli.cmd_reanchor(self._args())
@@ -1154,7 +1184,7 @@ class TestReanchorCLI(unittest.TestCase):
             s.read_systemd_live, s.snapshot_baseline = orig_read, orig_snap
         self.assertEqual(rc, 1)
         self.assertEqual(s.BASELINE_FILE.read_text(), before,
-                         "an empty snapshot must never overwrite curation without --force")
+                         "a failing systemctl must never write blindness down as intent")
 
     def test_systemctl_failure_refused(self):
         self._write_baseline(self._valid_baseline())
@@ -1168,6 +1198,242 @@ class TestReanchorCLI(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertEqual(s.BASELINE_FILE.read_text(), before,
                          "a failed read is not an empty system — reanchor must refuse blind")
+
+
+class TestReanchorTextSurgery(unittest.TestCase):
+    """M1/M2/M3: reanchor edits text in place — comments, ordering and even
+    invalid hand-edits survive; a failing systemctl writes nothing."""
+
+    def setUp(self):
+        import importlib.util, importlib.machinery
+        loader = importlib.machinery.SourceFileLoader("sonar_cli", os.path.join(os.path.dirname(__file__), "..", "src", "sonar"))
+        spec = importlib.util.spec_from_loader("sonar_cli", loader)
+        self.cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.cli)
+        self.confdir = tempfile.mkdtemp(prefix="sonar-test-surgery-")
+        self.orig_file, self.orig_dir = s.BASELINE_FILE, s.CONFIG_DIR
+        s.CONFIG_DIR = Path(self.confdir)
+        s.BASELINE_FILE = Path(self.confdir) / "baseline.toml"
+        self.cli.sonar_lib.BASELINE_FILE = s.BASELINE_FILE
+        self.cli.sonar_lib.CONFIG_DIR = s.CONFIG_DIR
+
+    def tearDown(self):
+        s.BASELINE_FILE, s.CONFIG_DIR = self.orig_file, self.orig_dir
+        shutil.rmtree(self.confdir, ignore_errors=True)
+
+    class _args:
+        add = None
+        add_all = False
+        force = False
+
+    CURATED = """# why this file looks like it does — do not lose me
+# fleet lifelines comment
+[settings]
+ignore = []
+
+[units]
+# auth substrate — failure breaks ssh in confusing ways
+"ssh-agent.service" = {}
+"syncthing.service" = { budget = "10" }
+"gone.service" = {}
+
+[timers]
+"""
+
+    def _run(self, text=None):
+        s.BASELINE_FILE.write_text(text if text is not None else self.CURATED)
+        orig_read, orig_snap = s.read_systemd_live, s.snapshot_baseline
+        s.read_systemd_live = lambda b: {"ts": NOW,
+            "units": {"ssh-agent.service": {"load": "loaded"}, "syncthing.service": {"load": "loaded"},
+                      "gone.service": {"load": "not-found"}}, "timers": {}}
+        s.snapshot_baseline = lambda: {"units": {}, "timers": {}, "ignore": []}
+        try:
+            return self.cli.cmd_reanchor(self._args())
+        finally:
+            s.read_systemd_live, s.snapshot_baseline = orig_read, orig_snap
+
+    def test_comments_and_order_survive(self):
+        rc = self._run()
+        self.assertEqual(rc, 0)
+        text = s.BASELINE_FILE.read_text()
+        self.assertIn("# why this file looks like it does", text)
+        self.assertIn("# auth substrate", text)
+        self.assertIn("# fleet lifelines comment", text)
+        self.assertNotIn('"gone.service"', text, "the not-found unit line must be removed")
+        self.assertIn('"ssh-agent.service"', text)
+
+    def test_invalid_value_text_preserved(self):
+        # M2: budget = "10" is invalid, but in-place editing must not launder
+        # it away — the operator's text survives, validation complains loudly
+        rc = self._run()
+        self.assertEqual(rc, 0)
+        self.assertIn('budget = "10"', s.BASELINE_FILE.read_text(),
+                      "in-place edit must preserve even invalid hand-edits verbatim")
+
+    def test_no_write_when_nothing_changes(self):
+        text = self.CURATED.replace('"gone.service" = {}\n', "")
+        s.BASELINE_FILE.write_text(text)
+        orig_read, orig_snap = s.read_systemd_live, s.snapshot_baseline
+        s.read_systemd_live = lambda b: {"ts": NOW,
+            "units": {"ssh-agent.service": {"load": "loaded"}, "syncthing.service": {"load": "loaded"}},
+            "timers": {}}
+        s.snapshot_baseline = lambda: {"units": {}, "timers": {}, "ignore": []}
+        before_stat = os.stat(s.BASELINE_FILE).st_mtime_ns
+        try:
+            rc = self.cli.cmd_reanchor(self._args())
+        finally:
+            s.read_systemd_live, s.snapshot_baseline = orig_read, orig_snap
+        self.assertEqual(rc, 0)
+        self.assertEqual(s.BASELINE_FILE.read_text(), text)
+        self.assertFalse(list(Path(self.confdir).glob("*.backup-*")),
+                         "no change must mean no write and no backup")
+
+    def test_unknown_add_rejected(self):
+        s.BASELINE_FILE.write_text(self.CURATED)
+        orig_read, orig_snap = s.read_systemd_live, s.snapshot_baseline
+        s.read_systemd_live = lambda b: {"ts": NOW, "units": {}, "timers": {}}
+        s.snapshot_baseline = lambda: {"units": {}, "timers": {}, "ignore": []}
+        args = self._args()
+        args.add = ["typo-nope.service"]
+        try:
+            rc = self.cli.cmd_reanchor(args)
+        finally:
+            s.read_systemd_live, s.snapshot_baseline = orig_read, orig_snap
+        self.assertEqual(rc, 1, "F3: a misspelled --add must fail loudly, not pass silently")
+
+
+class TestSnapshotCLI(unittest.TestCase):
+    """M3/M4: snapshot refuses blindness, backs up before overwrite, filters wide."""
+
+    def setUp(self):
+        import importlib.util, importlib.machinery
+        loader = importlib.machinery.SourceFileLoader("sonar_cli", os.path.join(os.path.dirname(__file__), "..", "src", "sonar"))
+        spec = importlib.util.spec_from_loader("sonar_cli", loader)
+        self.cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.cli)
+        self.confdir = tempfile.mkdtemp(prefix="sonar-test-snapcli-")
+        self.orig_file, self.orig_dir = s.BASELINE_FILE, s.CONFIG_DIR
+        s.CONFIG_DIR = Path(self.confdir)
+        s.BASELINE_FILE = Path(self.confdir) / "baseline.toml"
+        self.cli.sonar_lib.BASELINE_FILE = s.BASELINE_FILE
+        self.cli.sonar_lib.CONFIG_DIR = s.CONFIG_DIR
+
+    class _args:
+        write = True
+        force = True
+
+    def tearDown(self):
+        s.BASELINE_FILE, s.CONFIG_DIR = self.orig_file, self.orig_dir
+        shutil.rmtree(self.confdir, ignore_errors=True)
+
+    def test_read_failed_never_writes_even_with_force(self):
+        s.BASELINE_FILE.write_text('[units]\n"precious.service" = {}\n')
+        orig = s.snapshot_baseline
+        s.snapshot_baseline = lambda: {"units": {}, "timers": {}, "ignore": [], "read_failed": True}
+        try:
+            rc = self.cli.cmd_snapshot(self._args())
+        finally:
+            s.snapshot_baseline = orig
+        self.assertEqual(rc, 1)
+        self.assertIn("precious.service", s.BASELINE_FILE.read_text())
+
+    def test_force_overwrite_makes_backup(self):
+        s.BASELINE_FILE.write_text('[units]\n"precious.service" = {}\n')
+        orig = s.snapshot_baseline
+        s.snapshot_baseline = lambda: {"units": {"real.service": {}}, "timers": {}, "ignore": []}
+        try:
+            rc = self.cli.cmd_snapshot(self._args())
+        finally:
+            s.snapshot_baseline = orig
+        self.assertEqual(rc, 0)
+        backups = list(Path(self.confdir).glob("*.backup-*"))
+        self.assertTrue(backups, "--force overwrite must back up first")
+        self.assertIn("precious.service", backups[0].read_text())
+
+    def test_empty_snapshot_refused(self):
+        orig = s.snapshot_baseline
+        s.snapshot_baseline = lambda: {"units": {}, "timers": {}, "ignore": []}
+        try:
+            rc = self.cli.cmd_snapshot(self._args())
+        finally:
+            s.snapshot_baseline = orig
+        self.assertEqual(rc, 1)
+        self.assertFalse(s.BASELINE_FILE.exists())
+
+    def test_noise_filter_is_wide_and_loud(self):
+        self.assertTrue(s.is_noise_unit("run-u123-x.service"))
+        for prefix in ("gnome-", "gvfs-", "xdg-", "evolution-", "geoclue-", "hc-"):
+            self.assertTrue(s.is_noise_unit(prefix + "something.service"), prefix)
+        self.assertFalse(s.is_noise_unit("syncthing.service"))
+        self.assertFalse(s.is_noise_unit("ssh-agent.service"))
+
+
+class TestAdapterResolution(unittest.TestCase):
+    """M5: the adapters must find the core relative to themselves — a PREFIX
+    install moves the whole tree, and a wrong guess is silent blindness."""
+
+    def _tree_and_run(self, adapter):
+        import subprocess as sp
+        root = tempfile.mkdtemp(prefix="sonar-test-adapter-")
+        # fabricated PREFIX tree: <root>/share/sonar/{sonar-state.py,sonar_lib.py,adapters/<a>/}
+        share = Path(root) / "share" / "sonar"
+        (share / "adapters" / adapter).mkdir(parents=True)
+        shutil.copy(os.path.join(os.path.dirname(__file__), "..", "src", "sonar-state.py"), share)
+        shutil.copy(os.path.join(os.path.dirname(__file__), "..", "src", "sonar_lib.py"), share)
+        shutil.copy(os.path.join(os.path.dirname(__file__), "..", "adapters", adapter, "sonar-state.sh"),
+                    share / "adapters" / adapter)
+        os.chmod(share / "adapters" / adapter / "sonar-state.sh", 0o755)
+        env = dict(os.environ)
+        env["HOME"] = root  # no ~/.local/share/sonar here — relative resolution or nothing
+        env["SONAR_STATE_DIR"] = tempfile.mkdtemp(prefix="sonar-test-astate-")
+        env["SONAR_CONFIG_DIR"] = tempfile.mkdtemp(prefix="sonar-test-aconf-")
+        # baseline with a mature missing-unit condition so a line MUST appear if the core runs
+        Path(env["SONAR_CONFIG_DIR"], "baseline.toml").write_text('[units]\n"ghost-unit.service" = {}\n')
+        ms = {"confirmed": {"unit_missing:ghost-unit.service": {"first": time.time() - 400}},
+              "cache": {"ts": time.time(), "fp": "", "units": {}, "timers": {}}}
+        # fp is content-derived — compute it without touching module state
+        clean_shape = {"units": {"ghost-unit.service": {}}, "timers": {}, "ignore": [], "settings": {}}
+        ms["cache"]["fp"] = s._baseline_fp(clean_shape)
+        json.dump(ms, open(os.path.join(env["SONAR_STATE_DIR"], "machine-state.json"), "w"))
+        r = sp.run(["bash", str(share / "adapters" / adapter / "sonar-state.sh")],
+                   input='{"session_id":"t"}', capture_output=True, text=True, env=env, timeout=10)
+        shutil.rmtree(root, ignore_errors=True)
+        shutil.rmtree(env["SONAR_STATE_DIR"], ignore_errors=True)
+        shutil.rmtree(env["SONAR_CONFIG_DIR"], ignore_errors=True)
+        return r
+
+    def test_devin_adapter_finds_core_in_prefix_tree(self):
+        r = self._tree_and_run("devin")
+        self.assertIn("ghost-unit.service", r.stdout,
+                      f"devin adapter must resolve the core relative to itself; got stdout={r.stdout!r} stderr={r.stderr[:200]!r}")
+
+    def test_claude_code_adapter_finds_core_in_prefix_tree(self):
+        r = self._tree_and_run("claude-code")
+        self.assertIn("ghost-unit.service", r.stdout,
+                      f"claude-code adapter must resolve the core relative to itself; got stdout={r.stdout!r} stderr={r.stderr[:200]!r}")
+
+
+class TestMultipleConfigErrors(unittest.TestCase):
+    """M6: every config problem gets its own key — three problems, three announcements."""
+
+    def test_distinct_keys_per_problem(self):
+        confdir = tempfile.mkdtemp(prefix="sonar-test-multierr-")
+        orig_dir, orig_file = s.CONFIG_DIR, s.BASELINE_FILE
+        s.CONFIG_DIR = Path(confdir)
+        s.BASELINE_FILE = Path(confdir) / "baseline.toml"
+        s.BASELINE_FILE.write_text(
+            '[settings]\nboot_grace = "abc"\nignore = "everything"\n\n[units]\n"x.service" = { graec = 5 }\n')
+        try:
+            _, problems = s.load_baseline_checked()
+            self.assertGreaterEqual(len(problems), 3, "fixture should carry three distinct problems")
+            evs = [{"kind": "config_error", "unit": f"baseline#{i}", "fatal": p["fatal"], "msg": p["msg"]}
+                   for i, p in enumerate(problems)]
+            keys = {f"{e['kind']}:{e['unit']}" for e in evs}
+            self.assertEqual(len(keys), len(problems),
+                             "each problem must key distinctly or all but one are swallowed")
+        finally:
+            s.CONFIG_DIR, s.BASELINE_FILE = orig_dir, orig_file
+            shutil.rmtree(confdir, ignore_errors=True)
 
 
 class TestConfigValidation(unittest.TestCase):
