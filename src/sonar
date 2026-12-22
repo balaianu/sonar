@@ -218,7 +218,15 @@ def cmd_reanchor(args) -> int:
         return 1
     gone = {n for n, u in probe.get("units", {}).items() if u.get("load") == "not-found"}
     gone |= {n for n, t in probe.get("timers", {}).items() if t.get("load") == "not-found"}
-    merged, report = sonar_lib.merge_reanchor(old, snap, gone, args.add or [], args.add_all)
+    # noise-shaped units are never candidates: not printed, not in --add-all.
+    # an explicit --add by name still wins — stated intent beats any filter.
+    prelim = sonar_lib.merge_reanchor(old, snap, gone, [], False)[1]
+    noise_c = [c for c in prelim["candidates"] if sonar_lib.is_noise_unit(c)]
+    eff_add = list(args.add or [])
+    if args.add_all:
+        eff_add += [c for c in prelim["candidates"] if c not in noise_c]
+    merged, report = sonar_lib.merge_reanchor(old, snap, gone, eff_add, False)
+    report["noise_filtered"] = len(noise_c)
     unknown_adds = [n for n in (args.add or []) if n not in report["added"] and n not in old.get("units", {}) and n not in old.get("timers", {})]
     if unknown_adds:
         print(f"not candidates, not added: {', '.join(unknown_adds)}", file=sys.stderr)
@@ -227,6 +235,16 @@ def cmd_reanchor(args) -> int:
     added_units = [n for n in report["added"] if not n.endswith(".timer")]
     added_timers = [n for n in report["added"] if n.endswith(".timer")]
     new_text, changed = sonar_lib.reanchor_text_edit(text, report["removed"], added_units, added_timers)
+    # verification runs unconditionally: a surgery that silently changed
+    # nothing while removals were expected is exactly the case it exists for
+    differ = sonar_lib.reanchor_verify(text, new_text, merged)
+    if differ:
+        print("refusing to write: the edited text does not match the intended merge.", file=sys.stderr)
+        print("the file uses a TOML form text surgery cannot see (dotted sections or inline tables).", file=sys.stderr)
+        print("edit these entries by hand:", file=sys.stderr)
+        for name in differ:
+            print(f"  {name}", file=sys.stderr)
+        return 1
     if not changed:
         print("nothing to change — baseline already matches reality. no write, no backup needed.")
     else:
@@ -241,11 +259,14 @@ def cmd_reanchor(args) -> int:
         print(f"removed (unit file gone): {name}")
     for name in report["added"]:
         print(f"added: {name}")
-    if report["candidates"]:
+    visible_candidates = [c for c in report["candidates"] if not sonar_lib.is_noise_unit(c)]
+    if visible_candidates:
         print("candidates (NOT added — the baseline is curated):")
-        for name in report["candidates"]:
+        for name in visible_candidates:
             print(f"  {name}")
         print("add them with: sonar baseline reanchor --add=<name>  (repeatable, or --add-all)")
+    if report.get("noise_filtered"):
+        print(f"({report['noise_filtered']} noise-shaped units filtered — desktop plumbing, transients; add by hand if one matters)")
     if val_problems:
         print(f"note: {len(val_problems)} validation problem(s) in the baseline — run: sonar doctor")
     return 0

@@ -29,9 +29,7 @@ sonar baseline snapshot                 # exercise the live read path
 sonar status                            # exercise the diff path
 ```
 
-A test that only exercises a helper is half a test: behavior the user meets
-goes through the CLI or an adapter, and the regression tests for it should
-too.
+A test that only exercises a helper is half a test: behavior the user meets goes through the CLI or an adapter, and the regression tests for it should too.
 
 Test detection logic against a scratch service rather than real infrastructure. Never test by breaking a service you actually need. For live tests, remember the state cache: systemd is re-read at most once per `SONAR_CACHE_TTL` (default 300s), so use a scratch `SONAR_STATE_DIR` and a short TTL or you will chase ghosts that are really yesterday's cache.
 

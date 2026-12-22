@@ -11,7 +11,7 @@ Service-state awareness for agents. It senses, it never acts.
 Sonar is a smoke detector for the systemd user-service layer: a curated baseline of the services and timers a machine is expected to run, plus a hook that speaks when reality diverges from it — and otherwise not at all. A healthy machine produces zero output. Silence is the product.
 
 ```
-[service-state] nightly-backup.service FAILED (exit-code, job of backup.timer) · syncthing.service DOWN
+[service-state] nightly-backup.service FAILED (exit-code, job of backup.timer) · syncthing.service DOWN (inactive)
 ```
 
 ## Who this is for — and the honest limitation
@@ -26,10 +26,9 @@ Why the agent as consumer at all, when a five-line cron job with `notify-send` e
 make install                                    # CLI + hook core + adapters under ~/.local
 sonar baseline snapshot --write                 # capture what is active now
 $EDITOR ~/.config/sonar/baseline.toml           # curate: prune debris, keep only what you expect
-sonar doctor                                    # self-check: all six checks should pass
 ```
 
-Then wire the hook for your agent ([below](#wire-the-hook--the-step-that-makes-it-real)) — without it, everything above is inert. To see it work end to end, follow [Verify it works](#verify-it-works--expect-the-hold): expect a 5–10 minute hold before a fresh failure announces, that is the design.
+Then wire the hook for your agent ([below](#wire-the-hook--the-step-that-makes-it-real)) — without it, everything above is inert. After wiring, `sonar doctor` runs the full self-check: all six checks should pass. To see it work end to end, follow [Verify it works](#verify-it-works--expect-the-hold): expect a 5–10 minute hold before a fresh failure announces, that is the design.
 
 ## What it detects
 
@@ -98,7 +97,27 @@ For the Devin CLI, register `adapters/devin/sonar-state.sh` as a `UserPromptSubm
 
 with `/home/YOU` replaced by your actual home directory (JSON knows no `~`), and merged with any hooks already configured — the array appends, it does not replace. The adapter path above is where `make install` puts it. For other agents, the adapter is one thin shell wrapper: read stdin, call `sonar-state.py`, translate the stdout line into the agent's context-injection format.
 
-For Claude Code, register `adapters/claude-code/sonar-state.sh` as a `UserPromptSubmit` hook in `~/.claude/settings.json` — Claude Code adds a hook's plain stdout to context, so no envelope translation is needed. **Honest status: the adapter's command path is mechanically tested (payload in, correct line out, per-session silence) but has not yet run inside a live Claude Code session.** If you are that first user, the behavior to expect is exactly the verify-it-works sequence below.
+For Claude Code, register `adapters/claude-code/sonar-state.sh` as a `UserPromptSubmit` hook in `~/.claude/settings.json` — Claude Code adds a hook's plain stdout to context, so no envelope translation is needed:
+
+```json
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash ~/.local/share/sonar/adapters/claude-code/sonar-state.sh",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+merged with any hooks already configured — the array appends, it does not replace. (`~` works in this command.) **Verified in a live Claude Code session**: the hook fired with the real session id, the line reached the model, and the model quoted it.
 
 ### Verify it works — expect the hold
 

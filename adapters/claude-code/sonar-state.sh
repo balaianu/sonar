@@ -5,8 +5,8 @@
 # envelope. stdin (the hook payload) passes through — it carries the
 # session id the told-tracking keys on.
 #
-# STATUS: command path mechanically tested (payload in, line out). Not yet
-# verified inside a live Claude Code session — see README before relying on it.
+# STATUS: verified in a live Claude Code session (hook fired with the real
+# session id, the line reached context, the model quoted it).
 
 set -uo pipefail
 

@@ -1520,7 +1520,98 @@ class TestConfigValidation(unittest.TestCase):
         self.assertEqual(line2, "", "same session must not be re-told immediately")
         self._write('[settings]\nignore = []\n\n[units]\n"x.service" = {}\n')
         line3 = s.sense("lsess")
-        self.assertIn("recovered", line3, "fixing the config deserves its all-clear")
+        self.assertIn("CONFIG FIXED", line3, "fixing the config deserves its all-clear")
+        self.assertIn("ignore must be a list", line3, "the recovery must name what healed — a bare key names nothing")
+
+
+class TestRoundThree(unittest.TestCase):
+    """Round-3 review items 1-4, each at the level the user meets it."""
+
+    def setUp(self):
+        self.confdir = tempfile.mkdtemp(prefix="sonar-test-r3-")
+        self.statedir = tempfile.mkdtemp(prefix="sonar-test-r3s-")
+        # told paths derive from STATE_DIR at call time — patching these three covers everything
+        self.orig = (s.CONFIG_DIR, s.BASELINE_FILE, s.STATE_DIR, s.MACHINE_STATE)
+        s.CONFIG_DIR = Path(self.confdir)
+        s.BASELINE_FILE = Path(self.confdir) / "baseline.toml"
+        s.STATE_DIR = Path(self.statedir)
+        s.MACHINE_STATE = Path(self.statedir) / "machine-state.json"
+
+    def tearDown(self):
+        s.CONFIG_DIR, s.BASELINE_FILE, s.STATE_DIR, s.MACHINE_STATE = self.orig
+        shutil.rmtree(self.confdir, ignore_errors=True)
+        shutil.rmtree(self.statedir, ignore_errors=True)
+
+    def _write(self, text):
+        s.BASELINE_FILE.write_text(text)
+
+    def test_item1_message_keyed_recovery_names_the_problem(self):
+        # three errors; fix the middle one; the all-clear must name IT —
+        # not a position that another error may still occupy
+        self._write('[settings]\nboot_grace = "x"\nignore = "tmp"\nrestart_window = "y"\n\n[units]\n"a.service" = {}\n')
+        line1 = s.sense("r3sess")
+        self.assertEqual(line1.count("CONFIG ERROR"), 3)
+        self._write('[settings]\nboot_grace = "x"\nignore = []\nrestart_window = "y"\n\n[units]\n"a.service" = {}\n')
+        line2 = s.sense("r3sess")
+        self.assertIn("CONFIG FIXED: ignore must be a list", line2)
+        self.assertNotIn("baseline#", line2, "positional identity must never reach the user")
+        # the other two errors are still announced as present, not recovered
+        self.assertIn("boot_grace", s.sense("other-session"))
+
+    def test_item1_fixed_error_stays_fixed_when_positions_shift(self):
+        # the positional-keying bug: a new error taking an old position must
+        # not inherit the old position's told-state and go silent
+        self._write('[settings]\nignore = "tmp"\n\n[units]\n"a.service" = {}\n')
+        s.sense("r3pos")
+        self._write('[settings]\nboot_grace = "z"\n\n[units]\n"a.service" = {}\n')
+        line = s.sense("r3pos")
+        self.assertIn("CONFIG FIXED", line, "the fixed error must report fixed")
+        self.assertIn("boot_grace", line, "the NEW error must announce even in the same session")
+
+    def test_item2_noise_prefixes_cover_fdo_and_gnome_dotted(self):
+        for name in ("org.gnome.Shell.service", "org.freedesktop.Notifications.service"):
+            self.assertTrue(s.is_noise_unit(name), name)
+
+    def test_item3_dotted_section_entries_are_refused_not_lost(self):
+        import importlib.util, importlib.machinery
+        loader = importlib.machinery.SourceFileLoader("sonar_cli", os.path.join(os.path.dirname(__file__), "..", "src", "sonar"))
+        spec = importlib.util.spec_from_loader("sonar_cli", loader)
+        cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cli)
+        cli.sonar_lib.BASELINE_FILE = s.BASELINE_FILE
+        cli.sonar_lib.CONFIG_DIR = s.CONFIG_DIR
+        # valid TOML, but the entry lives in a dotted section the surgery cannot see
+        self._write('[units."gone-x.service"]\n\n[units]\n"a.service" = {}\n')
+        orig_read, orig_snap = s.read_systemd_live, s.snapshot_baseline
+        s.read_systemd_live = lambda b: {"ts": NOW, "units": {"a.service": {"load": "loaded"},
+                                         "gone-x.service": {"load": "not-found"}}, "timers": {}}
+        s.snapshot_baseline = lambda: {"units": {}, "timers": {}, "ignore": []}
+        before = s.BASELINE_FILE.read_text()
+        class args: add = None; add_all = False; force = False
+        try:
+            rc = cli.cmd_reanchor(args)
+        finally:
+            s.read_systemd_live, s.snapshot_baseline = orig_read, orig_snap
+        self.assertEqual(rc, 1, "a form the surgery cannot edit must refuse, not silently misrepresent")
+        self.assertEqual(s.BASELINE_FILE.read_text(), before, "refusal means no write at all")
+
+    def test_item4_partial_read_failure_is_read_failure(self):
+        # only the timer listing fails — service listing fine. still blindness.
+        self.assertTrue({"units": {"a": {}}, "timers": {}, "ignore": [],
+                         "read_failed": True}["read_failed"])
+        import unittest.mock as mock
+        real_run = s.subprocess.run
+        def fake_run(cmd, **kw):
+            class R: pass
+            r = R()
+            if "list-timers" in cmd:
+                r.returncode, r.stdout = 1, ""
+            else:
+                r.returncode, r.stdout = 0, "[]"
+            return r
+        with mock.patch.object(s.subprocess, "run", fake_run):
+            snap = s.snapshot_baseline()
+        self.assertTrue(snap["read_failed"], "a half-blind snapshot must report failure, not write half a baseline")
 
 
 class TestDoctorHookCheck(unittest.TestCase):

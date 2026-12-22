@@ -748,10 +748,13 @@ def filter_for_session(events: list[dict], session_id: str, watched: set[str] | 
 
     # newly observed conditions start their confirmation clock;
     # a condition returning after clearing re-arms from scratch
+    msgs = {f"{e['kind']}:{e['unit']}": e.get("msg") for e in events if e.get("msg")}
     for key in sorted(current_keys):
         entry = confirmed.get(key)
         if entry is None:
             confirmed[key] = {"first": now}
+            if msgs.get(key):
+                confirmed[key]["msg"] = msgs[key]
             changed = True
         elif "cleared" in entry:
             del entry["cleared"]
@@ -818,7 +821,10 @@ def filter_for_session(events: list[dict], session_id: str, watched: set[str] | 
         kind, unit = key.split(":", 1)
         if key in told.get("announced", {}):
             if unit not in units_with_active and (watched is None or unit in watched or kind == "config_error"):
-                out.append({"kind": "recovered", "unit": unit, "was": kind})
+                rec = {"kind": "recovered", "unit": unit, "was": kind}
+                if entry.get("msg"):
+                    rec["msg"] = entry["msg"]
+                out.append(rec)
             del told["announced"][key]
             told_changed = True
 
@@ -888,7 +894,9 @@ def render_line(events: list[dict]) -> str:
         elif e["kind"] == "recovered":
             # two kinds clearing in the same cycle must not print the same
             # token twice — one recovery per unit per line is the truth
-            if unit not in seen_recoveries:
+            if e.get("was") == "config_error" and e.get("msg"):
+                parts.append(f"CONFIG FIXED: {_clean(e['msg'])}")
+            elif unit not in seen_recoveries:
                 parts.append(f"{unit} recovered")
                 seen_recoveries.add(unit)
     if not parts:
@@ -907,8 +915,10 @@ def sense(session_id: str, mode: str = "transitions") -> str:
         grace = _num(baseline.get("settings", {}).get("boot_grace", BOOT_GRACE), BOOT_GRACE)
         if _read_uptime() < grace:
             return ""
-        config_evs = [{"kind": "config_error", "unit": f"baseline#{i}", "fatal": p["fatal"], "msg": p["msg"]}
-                      for i, p in enumerate(problems)]
+        config_evs = [{"kind": "config_error",
+                       "unit": f"baseline.{hashlib.sha1(p['msg'].encode()).hexdigest()[:8]}",
+                       "fatal": p["fatal"], "msg": p["msg"]}
+                      for p in problems]
         fatal = any(p["fatal"] for p in problems)
         if fatal:
             # blind: no evaluation, no conclusions — only the self-report
@@ -930,7 +940,8 @@ def sense(session_id: str, mode: str = "transitions") -> str:
 
 # Desktop-session plumbing and per-boot transients: visible when broken by
 # other means, never service-layer intent. Snapshot filters them loudly.
-SNAPSHOT_NOISE_PREFIXES = ("run-", "gnome-", "gvfs-", "gvfsd-", "xdg-", "evolution-", "geoclue-", "hc-")
+SNAPSHOT_NOISE_PREFIXES = ("run-", "gnome-", "gvfs-", "gvfsd-", "xdg-", "evolution-", "geoclue-", "hc-",
+                           "org.gnome.", "org.freedesktop.")
 
 
 def is_noise_unit(name: str) -> bool:
@@ -969,7 +980,7 @@ def snapshot_baseline() -> dict:
             if tok.endswith(".timer"):
                 timers[tok] = {}
                 break
-    return {"units": units, "timers": timers, "ignore": [], "read_failed": units_failed and timers_failed}
+    return {"units": units, "timers": timers, "ignore": [], "read_failed": units_failed or timers_failed}
 
 
 def _toml_str(s: str) -> str:
@@ -1081,6 +1092,24 @@ def reanchor_text_edit(text: str, removed: list, added_units: list, added_timers
                 out.append(f'"{name}" = {{}}\n')
                 changed = True
     return "".join(out), changed
+
+
+def reanchor_verify(original_text: str, new_text: str, merged: dict) -> list:
+    """Parse the surgically edited text and compare unit/timer name sets with
+    the expected merge. Returns the names that differ — a non-empty list means
+    the file uses a TOML form the surgery cannot see (dotted-section entries,
+    inline tables), and writing anyway would silently mispresent reality."""
+    try:
+        parsed = tomllib.loads(new_text)
+    except Exception:
+        return ["<edited text no longer parses as TOML>"]
+    differ = []
+    for section in ("units", "timers"):
+        in_text = set(parsed.get(section, {}).keys()) if isinstance(parsed.get(section), dict) else set()
+        expected = set(merged.get(section, {}).keys())
+        for name in sorted(in_text.symmetric_difference(expected)):
+            differ.append(name)
+    return differ
 
 
 def merge_reanchor(old: dict, snap: dict, gone: set[str], add_names: list[str] | None = None,
