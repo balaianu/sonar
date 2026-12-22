@@ -1170,3 +1170,90 @@ class TestReanchorCLI(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertEqual(s.BASELINE_FILE.read_text(), before,
                          "a failed read is not an empty system — reanchor must refuse blind")
+
+
+class TestConfigValidation(unittest.TestCase):
+    """B3: config mistakes must surface, never silently disable monitoring."""
+
+    def setUp(self):
+        for f in (s.STATE_DIR / "told").glob("*.json") if (s.STATE_DIR / "told").exists() else []:
+            f.unlink()
+        if s.MACHINE_STATE.exists():
+            s.MACHINE_STATE.unlink()
+
+    def _write(self, text):
+        s.BASELINE_FILE.write_text(text)
+
+    def test_invalid_toml_is_fatal_not_silent(self):
+        self._write("not valid = = [[[")
+        base, problems = s.load_baseline_checked()
+        self.assertTrue(any(p["fatal"] for p in problems))
+        self.assertEqual(base["units"], {})
+
+    def test_invalid_toml_announces_in_sense_without_hold(self):
+        self._write("not valid = = [[[")
+        line = s.sense("confsess")
+        self.assertIn("CONFIG ERROR", line)
+        self.assertIn("blind", line)
+
+    def test_fatal_freezes_clearing_no_false_recovery(self):
+        # a pre-existing confirmed condition must not 'clear' when sonar goes blind
+        s.save_machine_state({"confirmed": {"unit_failed:foo.service": {"first": NOW - 5000}}})
+        ms = s.load_machine_state()
+        ms["confirmed"]["unit_failed:foo.service"]["first"] = NOW - 400
+        told_dir = s.STATE_DIR / "told"
+        told_dir.mkdir(parents=True, exist_ok=True)
+        (told_dir / "fzsess-aaaaaaaa.json").write_text(json.dumps({"announced": {"unit_failed:foo.service": NOW - 300}}))
+        self._write("broken = = [[[")
+        line = s.sense("fzsess")
+        self.assertNotIn("recovered", line)
+        ms = s.load_machine_state()
+        self.assertNotIn("cleared", ms["confirmed"]["unit_failed:foo.service"],
+                         "going blind must never mark conditions cleared")
+
+    def test_string_boot_grace_crashes_nothing(self):
+        self._write('[settings]\nboot_grace = "600"\n\n[units]\n"x.service" = {}\n')
+        base, problems = s.load_baseline_checked()
+        self.assertTrue(any("boot_grace" in p["msg"] for p in problems))
+        self.assertNotIn("boot_grace", base["settings"], "wrong-typed key must be dropped, not crash the comparison")
+        line = s.sense("bsess")
+        self.assertIn("CONFIG ERROR", line)
+
+    def test_ignore_as_string_does_not_unwatch_everything(self):
+        base, problems = s.validate_baseline_data({"units": {"x.service": {}}, "settings": {"ignore": "tmp"}})
+        self.assertEqual(base["ignore"], [])
+        self.assertTrue(any("list" in p["msg"] for p in problems))
+
+    def test_units_as_list_drops_entries_not_file(self):
+        base, problems = s.validate_baseline_data({"units": ["x.service"], "timers": {"t.timer": {}}})
+        self.assertEqual(base["units"], {})
+        self.assertIn("t.timer", base["timers"], "one bad section must not take the others down")
+
+    def test_per_entry_isolation(self):
+        base, problems = s.validate_baseline_data({
+            "units": {"good.service": {"budget": 5}, "bad.service": "oops", "wrongkey.service": {"budget": "many"}}})
+        self.assertIn("good.service", base["units"])
+        self.assertNotIn("bad.service", base["units"])
+        self.assertIn("wrongkey.service", base["units"], "a bad key drops the key, not the entry")
+        self.assertNotIn("budget", base["units"]["wrongkey.service"])
+        self.assertEqual(len(problems), 2)
+
+    def test_broad_ignore_pattern_warned(self):
+        _, problems = s.validate_baseline_data({"units": {}, "settings": {"ignore": ["a"]}})
+        self.assertTrue(any("broad" in p["msg"] for p in problems))
+
+    def test_valid_config_zero_events(self):
+        self._write('[settings]\nignore = []\n\n[units]\n\n[timers]\n')
+        line = s.sense("vsess")
+        self.assertEqual(line, "")
+
+    def test_nonfatal_config_error_flows_lifecycle(self):
+        # announced once per session, recovers when fixed
+        self._write('[settings]\nignore = "tmp"\n\n[units]\n"x.service" = {}\n')
+        line1 = s.sense("lsess")
+        self.assertIn("CONFIG ERROR", line1)
+        line2 = s.sense("lsess")
+        self.assertEqual(line2, "", "same session must not be re-told immediately")
+        self._write('[settings]\nignore = []\n\n[units]\n"x.service" = {}\n')
+        line3 = s.sense("lsess")
+        self.assertIn("recovered", line3, "fixing the config deserves its all-clear")

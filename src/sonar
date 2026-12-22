@@ -13,20 +13,32 @@ import sonar_lib
 
 
 def cmd_status(_args) -> int:
-    baseline = sonar_lib.load_baseline()
+    baseline, problems = sonar_lib.load_baseline_checked()
+    for p in problems:
+        print(f"CONFIG ERROR: {p['msg']}")
     state = sonar_lib.current_state(baseline)
     if state is None:
         print("sonar: no state readable (systemctl unreachable and no cache)")
         return 1
     machine_state = sonar_lib.load_machine_state()
-    events = sonar_lib.compute_events(state, baseline, machine_state.get("restart_series", {}), machine_state.get("job_outcomes", {}))
+    config_evs = [{"kind": "config_error", "unit": "baseline", "fatal": p["fatal"], "msg": p["msg"]}
+                  for p in problems]
+    fatal = any(p["fatal"] for p in problems)
+    events = config_evs if fatal else config_evs + sonar_lib.compute_events(
+        state, baseline, machine_state.get("restart_series", {}), machine_state.get("job_outcomes", {}))
     age = int(time.time() - state.get("ts", 0))
     print(f"cache age: {age}s (ttl {sonar_lib.CACHE_TTL}s) · units {len(state.get('units', {}))} · timers {len(state.get('timers', {}))}")
     print(f"baseline: {len(baseline['units'])} units, {len(baseline['timers'])} timers expected")
-    if not baseline["units"] and not baseline["timers"]:
+    empty = not baseline["units"] and not baseline["timers"]
+    if empty:
         print("baseline is EMPTY — run: sonar baseline snapshot --write")
     line = sonar_lib.render_line(events)
-    print(line if line else "service layer matches baseline — quiet")
+    if line:
+        print(line)
+    elif not empty and not problems:
+        # 'quiet' is a claim about the world — only print it when something
+        # is actually being watched and the config itself is sound
+        print("service layer matches baseline — quiet")
     machine = sonar_lib.load_machine_state()
     confirmed = machine.get("confirmed", {})
     if confirmed:
@@ -52,6 +64,50 @@ def cmd_snapshot(args) -> int:
     else:
         sys.stdout.write(toml_text)
     return 0
+
+
+def cmd_doctor(_args) -> int:
+    """Full self-check: config validity, systemctl reachability, state hygiene.
+    sonar watches the machine; doctor watches sonar."""
+    rc = 0
+    baseline, problems = sonar_lib.load_baseline_checked()
+    if not sonar_lib.BASELINE_FILE.exists():
+        print(f"✗ no baseline at {sonar_lib.BASELINE_FILE} — run: sonar baseline snapshot --write")
+        rc = 1
+    elif problems:
+        for p in problems:
+            print(f"✗ {p['msg']}")
+        rc = 1
+    else:
+        print(f"✓ baseline valid: {len(baseline['units'])} units, {len(baseline['timers'])} timers")
+    if not baseline["units"] and not baseline["timers"] and sonar_lib.BASELINE_FILE.exists() and not problems:
+        print("✗ baseline is empty — nothing is being watched")
+        rc = 1
+    probe = sonar_lib.read_systemd_live(baseline)
+    if probe is None:
+        print("✗ systemctl --user unreachable — sonar is blind")
+        rc = 1
+    else:
+        missing_units = [n for n in baseline["units"] if n not in probe.get("units", {})]
+        missing_timers = [n for n in baseline["timers"] if n not in probe.get("timers", {})]
+        print(f"✓ systemctl readable: {len(probe.get('units', {}))} units, {len(probe.get('timers', {}))} timers probed")
+        for n in missing_units + missing_timers:
+            print(f"  note: {n} not visible to systemctl (missing or garbage-collected)")
+    print(f"✓ state dir: {sonar_lib.STATE_DIR}" if sonar_lib.STATE_DIR.exists() or True else "")
+    try:
+        sonar_lib.STATE_DIR.mkdir(parents=True, exist_ok=True)
+        probe_file = sonar_lib.STATE_DIR / ".doctor-probe"
+        probe_file.write_text("ok")
+        probe_file.unlink()
+        print("✓ state dir writable")
+    except Exception as e:
+        print(f"✗ state dir not writable: {e}")
+        rc = 1
+    hook_path = os.path.expanduser("~/.local/share/sonar/sonar-state.sh")
+    print(f"{'✓' if os.path.exists(hook_path) else '✗'} hook script {'present' if os.path.exists(hook_path) else 'missing — the sense never reaches sessions'}")
+    if not os.path.exists(hook_path):
+        rc = 1
+    return rc
 
 
 def cmd_reanchor(args) -> int:
@@ -112,6 +168,7 @@ def main() -> int:
     p.add_argument("--version", action="version", version=f"sonar {VERSION}")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("status", help="show current service-layer diff state")
+    sub.add_parser("doctor", help="full self-check: config, systemctl, state, hook")
     bp = sub.add_parser("baseline", help="baseline management")
     bsub = bp.add_subparsers(dest="bcmd", required=True)
     snap = bsub.add_parser("snapshot", help="capture current healthy state as baseline")
@@ -124,6 +181,8 @@ def main() -> int:
     args = p.parse_args()
     if args.cmd == "status":
         return cmd_status(args)
+    if args.cmd == "doctor":
+        return cmd_doctor(args)
     if args.bcmd == "snapshot":
         return cmd_snapshot(args)
     if args.bcmd == "reanchor":

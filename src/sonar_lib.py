@@ -383,23 +383,93 @@ def current_state(baseline: dict) -> dict | None:
     return live
 
 
-def load_baseline() -> dict:
-    """Missing or unreadable baseline = empty expectation = silence, by design.
-    A corrupt baseline producing blindness is a documented hazard: keep the file valid."""
+NUMERIC_SETTINGS = ("boot_grace", "timer_grace", "restart_budget", "restart_window", "max_run")
+NUMERIC_UNIT_KEYS = ("budget", "window")
+NUMERIC_TIMER_KEYS = ("grace", "max_run")
+
+
+def validate_baseline_data(data: dict) -> tuple[dict, list[dict]]:
+    """Per-entry sanitization of parsed baseline TOML. One bad entry disables
+    only that entry — a hand-edit typo must never blind the whole file, and
+    every problem is reported because silence-as-health cannot extend to
+    sonar's own configuration."""
+    problems = []
+    clean = {"units": {}, "timers": {}, "ignore": [], "settings": {}}
+
+    raw_settings = data.get("settings", {})
+    if isinstance(raw_settings, dict):
+        for k, v in raw_settings.items():
+            if k == "ignore":
+                continue
+            if k in NUMERIC_SETTINGS and _num(v, None) is None:
+                problems.append({"fatal": False, "msg": f"settings.{k} must be a positive number — key ignored"})
+                continue
+            clean["settings"][k] = v
+    elif raw_settings:
+        problems.append({"fatal": False, "msg": "[settings] is not a table — ignored"})
+
+    raw_ignore = raw_settings.get("ignore", []) if isinstance(raw_settings, dict) else []
+    if isinstance(raw_ignore, str):
+        problems.append({"fatal": False, "msg": "ignore must be a list, not a string — as written it matched nearly EVERYTHING"})
+    elif isinstance(raw_ignore, list):
+        for pat in raw_ignore:
+            if not isinstance(pat, str):
+                problems.append({"fatal": False, "msg": f"ignore entry {pat!r} is not a string — dropped"})
+                continue
+            if len(pat) < 3 and pat:
+                problems.append({"fatal": False, "msg": f'ignore pattern "{pat}" is dangerously broad — substring matching means it hits almost everything'})
+            clean["ignore"].append(pat)
+    elif raw_ignore:
+        problems.append({"fatal": False, "msg": "ignore must be a list of strings — ignored"})
+
+    def _entries(section, numeric_keys):
+        out = {}
+        raw = data.get(section, {})
+        if not isinstance(raw, dict):
+            if raw:
+                problems.append({"fatal": False, "msg": f"[{section}] is not a table — every entry in it dropped"})
+            return out
+        for name, cfg in raw.items():
+            if not isinstance(name, str) or not name.strip():
+                problems.append({"fatal": False, "msg": f"[{section}] has an empty or non-string unit name — dropped"})
+                continue
+            if not isinstance(cfg, dict):
+                problems.append({"fatal": False, "msg": f'{section} entry "{name}" is not a table — dropped'})
+                continue
+            good = {}
+            for k, v in cfg.items():
+                if k in numeric_keys and _num(v, None) is None:
+                    problems.append({"fatal": False, "msg": f'{section} entry "{name}": {k} must be a positive number — key ignored'})
+                    continue
+                good[k] = v
+            out[name] = good
+        return out
+
+    clean["units"] = _entries("units", NUMERIC_UNIT_KEYS)
+    clean["timers"] = _entries("timers", NUMERIC_TIMER_KEYS)
+    return clean, problems
+
+
+def load_baseline_checked() -> tuple[dict, list[dict]]:
+    """Baseline plus problem list. Missing file is empty expectation by design
+    — not an error. Unparseable TOML is fatal: nothing can be evaluated, and
+    the caller must not conclude anything about the world."""
     empty = {"units": {}, "timers": {}, "ignore": [], "settings": {}}
     if not BASELINE_FILE.exists():
-        return empty
+        return empty, []
     try:
         data = tomllib.loads(BASELINE_FILE.read_text())
-        settings = data.get("settings", {})
-        return {
-            "units": data.get("units", {}),
-            "timers": data.get("timers", {}),
-            "ignore": settings.get("ignore", []) if isinstance(settings, dict) else [],
-            "settings": settings if isinstance(settings, dict) else {},
-        }
-    except Exception:
-        return empty
+    except Exception as e:
+        return empty, [{"fatal": True, "msg": f"baseline is not valid TOML — sonar is blind: {e}"}]
+    if not isinstance(data, dict):
+        return empty, [{"fatal": True, "msg": "baseline did not parse to a table — sonar is blind"}]
+    return validate_baseline_data(data)
+
+
+def load_baseline() -> dict:
+    """Missing or unreadable baseline = empty expectation = silence, by design.
+    Callers that surface configuration health use load_baseline_checked."""
+    return load_baseline_checked()[0]
 
 
 def compute_events(state: dict, baseline: dict, series: dict | None = None, outcomes: dict | None = None) -> list[dict]:
@@ -411,7 +481,8 @@ def compute_events(state: dict, baseline: dict, series: dict | None = None, outc
     events = []
     now = time.time()
     uptime = _read_uptime()
-    if uptime < baseline.get("settings", {}).get("boot_grace", BOOT_GRACE):
+    boot_grace = _num(baseline.get("settings", {}).get("boot_grace", BOOT_GRACE), BOOT_GRACE)
+    if uptime < boot_grace:
         return []
     units = state.get("units", {})
     timers = state.get("timers", {})
@@ -637,12 +708,17 @@ def filter_for_session(events: list[dict], session_id: str) -> list[dict]:
             entry["first"] = now
             changed = True
 
-    # cleared conditions: mark (do NOT delete — every session deserves its all-clear)
-    for key in list(confirmed):
-        entry = confirmed[key]
-        if key not in current_keys and "cleared" not in entry:
-            entry["cleared"] = now
-            changed = True
+    # cleared conditions: mark (do NOT delete — every session deserves its all-clear).
+    # a fatal config error freezes this entirely: when sonar cannot see at all,
+    # nothing may conclude that anything cleared — a broken edit must never
+    # announce false recoveries for conditions it can no longer evaluate.
+    fatal_blind = any(e.get("kind") == "config_error" and e.get("fatal") for e in events)
+    if not fatal_blind:
+        for key in list(confirmed):
+            entry = confirmed[key]
+            if key not in current_keys and "cleared" not in entry:
+                entry["cleared"] = now
+                changed = True
 
     # purge cleared entries past the keep window
     for key in list(confirmed):
@@ -663,7 +739,13 @@ def filter_for_session(events: list[dict], session_id: str) -> list[dict]:
     for e in events:
         key = f"{e['kind']}:{e['unit']}"
         c = confirmed.get(key)
-        if c and "cleared" not in c and now - c["first"] >= min(CACHE_TTL, 300):
+        # config errors are sonar's own self-report, not a flaky external
+        # condition — the confirmation hold exists for the world, not for the
+        # instrument itself. they are eligible at first sight.
+        if e.get("kind") == "config_error":
+            if c and "cleared" not in c:
+                eligible.append(e)
+        elif c and "cleared" not in c and now - c["first"] >= min(CACHE_TTL, 300):
             eligible.append(e)
 
     told = _load_told(session_id)
@@ -746,6 +828,8 @@ def render_line(events: list[dict]) -> str:
             parts.append(line + ")")
         elif e["kind"] == "timer_missed":
             parts.append(f"{unit} missed beat (last {_fmt_age(e['last'])} ago)")
+        elif e["kind"] == "config_error":
+            parts.append(f"CONFIG ERROR: {_clean(e.get('msg', 'baseline problem'))}")
         elif e["kind"] == "recovered":
             # two kinds clearing in the same cycle must not print the same
             # token twice — one recovery per unit per line is the truth
@@ -764,15 +848,22 @@ def sense(session_id: str, mode: str = "transitions") -> str:
     try:
         if mode == "off":
             return ""
-        baseline = load_baseline()
-        grace = baseline.get("settings", {}).get("boot_grace", BOOT_GRACE)
+        baseline, problems = load_baseline_checked()
+        grace = _num(baseline.get("settings", {}).get("boot_grace", BOOT_GRACE), BOOT_GRACE)
         if _read_uptime() < grace:
             return ""
+        config_evs = [{"kind": "config_error", "unit": "baseline", "fatal": p["fatal"], "msg": p["msg"]}
+                      for p in problems]
+        fatal = any(p["fatal"] for p in problems)
+        if fatal:
+            # blind: no evaluation, no conclusions — only the self-report
+            filtered = filter_for_session(config_evs, session_id)
+            return render_line(filtered)
         state = current_state(baseline)
         if state is None:
             return ""
         ms = load_machine_state()
-        events = compute_events(state, baseline, ms.get("restart_series", {}), ms.get("job_outcomes", {}))
+        events = config_evs + compute_events(state, baseline, ms.get("restart_series", {}), ms.get("job_outcomes", {}))
         filtered = filter_for_session(events, session_id)
         return render_line(filtered)
     except Exception:
