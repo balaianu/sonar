@@ -1387,6 +1387,11 @@ class TestAdapterResolution(unittest.TestCase):
         env["HOME"] = root  # no ~/.local/share/sonar here — relative resolution or nothing
         env["SONAR_STATE_DIR"] = tempfile.mkdtemp(prefix="sonar-test-astate-")
         env["SONAR_CONFIG_DIR"] = tempfile.mkdtemp(prefix="sonar-test-aconf-")
+        # the adapter spawns a fresh python that reads REAL uptime — the test's
+        # uptime stub cannot reach it. CI runners boot minutes ago, so without
+        # this the (correct) boot grace silences the line and the test fails
+        # exactly where it matters most.
+        env["SONAR_BOOT_GRACE"] = "0"
         # baseline with a mature missing-unit condition so a line MUST appear if the core runs
         Path(env["SONAR_CONFIG_DIR"], "baseline.toml").write_text('[units]\n"ghost-unit.service" = {}\n')
         ms = {"confirmed": {"unit_missing:ghost-unit.service": {"first": time.time() - 400}},
